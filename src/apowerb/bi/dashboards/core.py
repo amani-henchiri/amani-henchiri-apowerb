@@ -20,8 +20,11 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+from apowerb.bi.spec.models import FilterSpec, SourceSpec, VisualSpec
 
 
 # ---------------------------------------------------------------------------
@@ -33,6 +36,7 @@ class ComponentType(str, Enum):
     CHART = "chart"
     KEY_VALUE = "key_value"
     TABLE = "table"
+    VISUAL = "visual"  # spec v2: inline visual bound to a dashboard source
 
 
 class TrendDirection(str, Enum):
@@ -235,7 +239,7 @@ class DashboardComponent(BaseModel):
     """
     One slot in a dashboard grid.
 
-    Exactly one of chart / key_value / table must be set.
+    Exactly one of chart / key_value / table / visual must be set.
     component_type is derived automatically by the validator.
     """
 
@@ -247,11 +251,14 @@ class DashboardComponent(BaseModel):
     chart: ChartWidget | None = None
     key_value: KeyValue | None = None
     table: TableWidget | None = None
+    visual: VisualSpec | None = None  # spec v2
 
     @model_validator(mode="after")
     def exactly_one_component(self) -> "DashboardComponent":
         populated = [
-            f for f in ("chart", "key_value", "table") if getattr(self, f) is not None
+            f
+            for f in ("chart", "key_value", "table", "visual")
+            if getattr(self, f) is not None
         ]
         if len(populated) != 1:
             raise ValueError(
@@ -261,6 +268,7 @@ class DashboardComponent(BaseModel):
             "chart": ComponentType.CHART,
             "key_value": ComponentType.KEY_VALUE,
             "table": ComponentType.TABLE,
+            "visual": ComponentType.VISUAL,
         }
         if expected[populated[0]] != self.component_type:
             raise ValueError(
@@ -326,6 +334,16 @@ class DashboardComponent(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class TemplateRef(BaseModel):
+    """Provenance of a dashboard built from a template: which template and version,
+    the file column behind each template slot, and the parameters used."""
+
+    id: str
+    version: int = Field(default=1, ge=1)
+    columns: dict[str, str | None] = Field(default_factory=dict)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class Dashboard(BaseModel):
     """
     A named, versioned grid of components.
@@ -352,6 +370,15 @@ class Dashboard(BaseModel):
 
     # content
     components: list[DashboardComponent] = Field(default_factory=list)
+
+    # spec v2: the dashboard owns its data (sources, measures, global filters).
+    # Old JSON without these fields loads unchanged (spec_version 1, empty lists).
+    spec_version: int = Field(default=1, ge=1)
+    sources: list[SourceSpec] = Field(default_factory=list)
+    filters: list[FilterSpec] = Field(default_factory=list)
+    template: TemplateRef | None = None
+    # Language of the texts written at compute time (numbers, dates, « Toutes »); None = French.
+    locale: Literal["fr", "en"] | None = None
 
     # layout
     columns: int = Field(default=12, ge=1, le=24, description="Grid column count")
@@ -393,7 +420,17 @@ class Dashboard(BaseModel):
         permissions: list[str] | None = None,
         created_by: str | None = None,
         agent_id: int | None = None,
+        sources: list[SourceSpec] | None = None,
+        filters: list[FilterSpec] | None = None,
+        spec_version: int | None = None,
+        template: TemplateRef | dict | None = None,
+        locale: str | None = None,
     ) -> "Dashboard":
+        sources = sources or []
+        filters = filters or []
+        has_v2 = bool(sources or filters) or any(
+            c.component_type == ComponentType.VISUAL for c in components or []
+        )
         return cls(
             title=title,
             description=description,
@@ -403,11 +440,31 @@ class Dashboard(BaseModel):
             permissions=permissions or [],
             created_by=created_by,
             agent_id=agent_id,
+            sources=sources,
+            filters=filters,
+            spec_version=spec_version or (2 if has_v2 else 1),
+            template=template,
+            locale=locale,
         )
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def next_free_row(self) -> int:
+        """Premiere ligne libre sous tous les composants.
+
+        Un appelant qui ne precise pas de position veut ajouter "a la suite" :
+        c'est la ligne rendue ici. On raisonne sur ``row + height``, et non sur
+        ``row`` seul -- un composant haut de six lignes pose en ligne 2 occupe
+        jusqu'a la ligne 8, et s'arreter a ``max(row)`` le ferait recouvrir.
+
+        Deux composants cote a cote partagent la meme ligne : le maximum, et
+        non la somme, est donc la bonne mesure.
+        """
+        if not self.components:
+            return 0
+        return max(c.position.row + c.position.height for c in self.components)
 
     def add_component(self, component: DashboardComponent) -> "Dashboard":
         """Return a new Dashboard with the component appended (immutable)."""

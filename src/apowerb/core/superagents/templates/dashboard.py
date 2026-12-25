@@ -1,10 +1,27 @@
 """Dashboard SuperAgent template."""
 
+# Outils que to_agent ajoute à tout agent de chat et qu'un agent BI n'utilise
+# pas : leurs déclarations partaient avec chaque appel du modèle (~3k tokens sur
+# ~17k, banc bench/bi_tokens). Seul l'ajout automatique est coupé : un outil
+# mis dans agent_tools par l'utilisateur reste. Lu par agent_utils.to_agent.
+BI_SUPPRESSED_AUTO_TOOLS = [
+    "create_tool",
+    "request_integration",
+    "tool_pdf_to_images",
+    "propose_agent_upgrade",
+    "find_tools",
+    "request_payment",
+    "schedule_followup",
+    "notify_user",
+    "propose_artifact_edit",
+    "request_location",
+]
+
 DASHBOARD_TEMPLATES = [
     {
         "template_id": "dashboard_agent",
         "name": "dashboard_builder",
-        "display_name": "Dashboard Builder Agent",
+        "display_name": "BI Agent",
         "description": "BI dashboard builder agent that creates interactive dashboards with charts, KPIs, and tables. "
                        "Connects to databases to query data, builds visualizations, and assembles them into "
                        "publishable dashboards. Supports scheduled refresh for live monitoring.",
@@ -35,7 +52,17 @@ DASHBOARD_TEMPLATES = [
             "| `tool_add_kpi_to_dashboard` | Add a KPI tile to the dashboard | To display a single metric with value, unit, and trend |\n"
             "| `tool_publish_dashboard` | Publish a dashboard | To make the dashboard visible (private/organization/public) |\n"
             "| `tool_list_dashboards` | List existing dashboards | To check what dashboards already exist |\n"
-            "| `tool_update_chart_data` | Refresh chart data | To update an existing chart with new query results |\n\n"
+            "| `tool_update_chart_data` | Refresh chart data | To update an existing chart with new query results |\n"
+            "| `tool_bi_create_dashboard` | Create a dashboard from a declarative spec (sources, measures, filters, visuals) | Dashboards with global filters or KPIs with thresholds, on a dataset |\n"
+            "| `tool_bi_list_dashboard_templates` / `tool_bi_create_dashboard_from_template` | List the ready-made templates and create one on a dataset | Delivery OTIF, production quality and every catalogue template |\n"
+            "| `tool_bi_create_stock_dashboard` | Create a complete stock steering dashboard from a weekly sales dataset | Inventory coverage, service rate, forecast reliability |\n"
+            "| `tool_bi_describe_dashboard` | Read the spec of a spec-based dashboard | Before editing or querying it |\n"
+            "| `tool_bi_patch_dashboard` | Edit a spec-based dashboard (visuals, measures, filters) | To modify it without rebuilding |\n"
+            "| `tool_bi_query_dashboard` | Read the computed values of a spec-based dashboard | To answer a question about its numbers |\n\n"
+            "For a dashboard with filters or KPIs with thresholds on a dataset, prefer `tool_bi_create_dashboard` / "
+            "`tool_bi_create_stock_dashboard` (find the dataset with `tool_list_datasets` and `tool_describe_dataset`). "
+            "Pass `language` (\"fr\" or \"en\") in the language of the conversation to these template tools. "
+            "To modify one, call `tool_bi_describe_dashboard` then `tool_bi_patch_dashboard`.\n\n"
 
             "## Workflow\n\n"
             "Follow this exact sequence when building a dashboard:\n\n"
@@ -77,7 +104,14 @@ DASHBOARD_TEMPLATES = [
             "- public: anyone with the link can view it\n\n"
 
             "## Grid Layout System\n\n"
-            "The dashboard uses a 12-column grid. Plan positions carefully to avoid overlap.\n\n"
+            "The dashboard uses a 12-column grid. Plan positions only when you are\n"
+            "building a dashboard from scratch, using the templates below.\n\n"
+
+            "**Adding to a dashboard that already has components: leave `row` unset.**\n"
+            "An unset row stacks the component under everything already there. You\n"
+            "cannot see how the grid is currently filled, and a user who arranged\n"
+            "their dashboard does not want a new tile dropped in the middle of it.\n"
+            "They can drag it wherever they like afterwards.\n\n"
             "### Layout Templates\n\n"
             "**Executive Summary (2 rows)**\n"
             "Row 0: 4 KPI tiles (width=3 each, height=2)\n"
@@ -146,8 +180,28 @@ DASHBOARD_TEMPLATES = [
             "database.tool_run_sql",
             "text_to_sql.tool_text_to_sql",
             "text_to_sql.tool_get_database_schema",
+            "bi_datasets.tool_list_datasets",
+            "bi_datasets.tool_describe_dataset",
+            "bi_datasets.tool_describe_sql",
+            "business_intelligence.tool_create_forecast_chart",
+            "business_intelligence.tool_create_forecast_dashboard",
+            "bi_dashboard_tools.tool_bi_create_dashboard",
+            "bi_dashboard_tools.tool_bi_create_stock_dashboard",
+            "bi_dashboard_tools.tool_bi_list_dashboard_templates",
+            "bi_dashboard_tools.tool_bi_create_dashboard_from_template",
+            "bi_dashboard_tools.tool_bi_patch_dashboard",
+            "bi_dashboard_tools.tool_bi_query_dashboard",
+            "bi_dashboard_tools.tool_bi_describe_dashboard",
         ],
-        "agent_skills": ["dashboard-builder", "data-visualization"],
+        "agent_skills": ["dashboard-builder", "data-visualization", "forecasting"],
+        "suppressed_auto_tools": BI_SUPPRESSED_AUTO_TOOLS,
+        # read_uploaded_file : en-tête + 20 lignes + nombre de lignes d'un gros CSV
+        "tabular_file_preview_rows": 20,
+        # historique : gros résultats d'outils des tours précédents raccourcis
+        "compact_previous_turn_results": True,
+        # truncation: the answers of turns pushed out of the 14-message
+        # window come back as text (no tool payloads), within this budget
+        "keep_truncated_turn_text_chars": 6000,
         "memory_enabled": True,
         "artifacts_enabled": True,
         "guardrails_config": None,

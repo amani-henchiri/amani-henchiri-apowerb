@@ -21,7 +21,7 @@ class _FakeSettings:
 @pytest.fixture
 def configured(monkeypatch):
     monkeypatch.setattr(
-        dl, "get_settings", lambda: _FakeSettings("gemini/gemini-2.5-flash", "sk-shared")
+        dl, "get_settings", lambda: _FakeSettings("gemini/gemini-3.5-flash-lite", "sk-shared")
     )
 
 
@@ -42,20 +42,37 @@ def _no_encryption(monkeypatch):
 
 def test_builder_uses_env_model_and_key(configured, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    model = builder.build_litellm_model(
+    captured = {}
+
+    def fake_litellm(**kwargs):
+        captured.update(kwargs)
+        return type("Model", (), kwargs)()
+
+    monkeypatch.setattr(builder, "LiteLlm", fake_litellm)
+    builder.build_litellm_model(
         {"agent_model": "thaink2/default", "agent_model_params": {}}, temperature=None
     )
-    assert model.model == "gemini/gemini-2.5-flash"
-    # Gemini passe par l'env var, cf. commentaire du builder
+    assert captured["model"] == "gemini/gemini-3.5-flash-lite"
+    # The shared key now travels as the api_key PARAM, never through os.environ:
+    # writing it there leaked it to other cached agents in the worker
+    # (cross-customer, fixed 2026-09-29).
+    assert captured["api_key"] == "sk-shared"
     import os
 
-    assert os.environ["GEMINI_API_KEY"] == "sk-shared"
+    assert "GEMINI_API_KEY" not in os.environ
 
 
 def test_agent_carried_credentials_are_ignored(configured, monkeypatch):
     """Cle et endpoint plantes sur l'agent ne doivent jamais servir."""
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    model = builder.build_litellm_model(
+    captured = {}
+
+    def fake_litellm(**kwargs):
+        captured.update(kwargs)
+        return type("Model", (), kwargs)()
+
+    monkeypatch.setattr(builder, "LiteLlm", fake_litellm)
+    builder.build_litellm_model(
         {
             "agent_model": "thaink2/default",
             "agent_model_params": {
@@ -65,11 +82,14 @@ def test_agent_carried_credentials_are_ignored(configured, monkeypatch):
         },
         temperature=None,
     )
-    assert model.model == "gemini/gemini-2.5-flash"
-    assert "evil.example" not in str(getattr(model, "api_base", "") or "")
+    assert captured["model"] == "gemini/gemini-3.5-flash-lite"
+    assert "evil.example" not in str(captured.get("api_base", "") or "")
+    # The shared thaink2 key is used, never the agent-carried attacker key, and
+    # it does not leak through os.environ (fixed 2026-09-29).
+    assert captured["api_key"] == "sk-shared"
     import os
 
-    assert os.environ["GEMINI_API_KEY"] == "sk-shared"
+    assert "GEMINI_API_KEY" not in os.environ
 
 
 def test_builder_honours_configured_api_base(configured_openai_compat):
@@ -89,6 +109,84 @@ def test_builder_leaves_a_normal_agent_alone(configured):
         temperature=None,
     )
     assert model.model.endswith("mistral-large-latest")
+
+
+def test_builder_preserves_azure_ai_provider_and_api_version(configured, monkeypatch):
+    captured = {}
+
+    def fake_litellm(**kwargs):
+        captured.update(kwargs)
+        return type("Model", (), kwargs)()
+
+    monkeypatch.setattr(builder, "LiteLlm", fake_litellm)
+    model = builder.build_litellm_model(
+        {
+            "agent_model": "azure_ai/llama-3-3-70b-instruct",
+            "agent_model_params": {
+                "model_api_base": "https://foundry.example/models",
+                "model_api_key": "azure-token-or-api-key",
+                "model_api_version": "2025-04-01-preview",
+            },
+        },
+        temperature=None,
+    )
+
+    # main passe aussi un client LiteLLM maison ; ce test porte sur le routage.
+    captured.pop("llm_client", None)
+    assert captured == {
+        "model": "azure_ai/llama-3-3-70b-instruct",
+        "api_base": "https://foundry.example/models",
+        "api_key": "azure-token-or-api-key",
+        "api_version": "2025-04-01-preview",
+        "drop_params": True,
+    }
+    assert model.model == captured["model"]
+
+
+def test_builder_accepts_api_version_alias(configured, monkeypatch):
+    captured = {}
+
+    def fake_litellm(**kwargs):
+        captured.update(kwargs)
+        return type("Model", (), kwargs)()
+
+    monkeypatch.setattr(builder, "LiteLlm", fake_litellm)
+    builder.build_litellm_model(
+        {
+            "agent_model": "azure_ai/mistral-large",
+            "agent_model_params": {
+                "model_api_base": "https://foundry.example/models",
+                "api_version": "2025-01-01",
+            },
+        },
+        temperature=None,
+    )
+
+    assert captured["model"] == "azure_ai/mistral-large"
+    assert captured["api_version"] == "2025-01-01"
+
+
+def test_default_model_ignores_agent_api_version(configured, monkeypatch):
+    """Comme la cle et l'endpoint : un api_version plante sur un agent
+    « default » ne doit ni etre stocke ni partir vers le modele mutualise."""
+    params = {"model_api_version": "2025-04-01-preview", "api_version": "2024-01-01"}
+    assert dl.strip_default_llm_params("thaink2/default", params) == {}
+    _, resolved = dl.resolve_model_credentials("thaink2/default", params)
+    assert "model_api_version" not in resolved and "api_version" not in resolved
+
+    captured = {}
+
+    def fake_litellm(**kwargs):
+        captured.update(kwargs)
+        return type("Model", (), kwargs)()
+
+    monkeypatch.setattr(builder, "LiteLlm", fake_litellm)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    builder.build_litellm_model(
+        {"agent_model": "thaink2/default", "agent_model_params": params},
+        temperature=None,
+    )
+    assert "api_version" not in captured
 
 
 def test_validation_accepts_the_default_model_when_configured(configured):

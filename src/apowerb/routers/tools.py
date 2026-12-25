@@ -1,3 +1,13 @@
+"""Tools and MCP server configuration, under ``/api/tools``, ``/api/tools_config`` and ``/api/mcp_configs``.
+
+``/tools`` lists the available tools, their documentation (``/tools/docs``) and
+the parameters each one expects (``/tools/{tool_name}/params``). ``/tools_config``
+creates, reads, updates and deletes tool configurations. ``/mcp_configs`` lists,
+creates and updates the current user's MCP server configurations, and
+``POST /mcp_configs/reload`` regenerates the dynamic toolbox config and restarts
+the toolbox.
+"""
+
 import json
 import os
 import signal
@@ -14,6 +24,7 @@ from apowerb.tools_store.tools_helpers import (
     find_system_tool_config,
     list_all_tool_configs,
     list_user_tool_configs,
+    redact_foreign_tool_config,
     register_tool_config,
     update_tool_config,
 )
@@ -22,6 +33,7 @@ from apowerb.auth.dependencies import get_current_user
 from apowerb.users import schemas as user_schemas
 from apowerb.helpers.emails import get_domain_from_email
 from apowerb.configs.paths import toolbox_dir
+from apowerb.core.agent_helpers.mcp_loader import stdio_transport_enabled
 
 logger = getLogger(__name__)
 router = APIRouter()
@@ -40,8 +52,19 @@ def _toolbox_dir() -> Path:
 
 
 @router.get("/tools", tags=["tools"])
-async def list_tools(tools_store=Depends(get_tools_store), _current_user: user_schemas.User = Depends(get_current_user)):
-    """Endpoint to list all available tools."""
+async def list_tools(
+    include_status: bool = False,
+    tools_store=Depends(get_tools_store),
+    _current_user: user_schemas.User = Depends(get_current_user),
+):
+    """Endpoint to list all available tools.
+
+    With ``include_status=true``, each tool becomes ``{"name", "needs_config"}``
+    so the UI can tell, in one call, which tools still need a user-supplied
+    param or an integration login. The default shape is unchanged.
+    """
+    if include_status:
+        return tools_store.get_all_tools_with_status()
     return tools_store.get_all_tools()
 
 
@@ -61,8 +84,14 @@ async def get_tool_params(tool_name: str, tools_store=Depends(get_tools_store), 
 async def list_tool_configs(
     current_user: user_schemas.User = Depends(get_current_user),
 ):
-    """Endpoint to list all tool configs for the current user."""
-    return list_user_tool_configs(user_id=current_user.email)
+    """Endpoint to list all tool configs for the current user.
+
+    Shared ``system`` configs are listed with their param names only.
+    """
+    return [
+        redact_foreign_tool_config(c, current_user.email)
+        for c in list_user_tool_configs(user_id=current_user.email)
+    ]
 
 
 @router.get("/tools_config/{tool_config_id}", tags=["tools_config"])
@@ -75,7 +104,7 @@ async def get_tool_configs(
         tool_config_id=tool_config_id,
         owner_id=current_user.email,
     )
-    return tools_configs
+    return redact_foreign_tool_config(tools_configs, current_user.email)
 
 
 @router.post("/tools_config", tags=["tools_config"])
@@ -134,6 +163,17 @@ async def list_mcp_configs(
     result = []
     for c in mcp_configs:
         params = c.get("tool_config_params", {})
+        # Headers, env and query params carry the credentials: values only
+        # for the owner, names only for a shared config.
+        owned = c.get("owner_id") == current_user.email
+
+        def _prefixed(prefix: str) -> dict:
+            return {
+                k[len(prefix):]: (v if owned else None)
+                for k, v in params.items()
+                if k.startswith(prefix)
+            }
+
         transport = params.get("transport", "http")
         mcp_type = params.get("mcp_type", "")
         mcp_server = {
@@ -156,14 +196,11 @@ async def list_mcp_configs(
         if transport == "stdio":
             mcp_server["command"] = params.get("command", "")
             mcp_server["args"] = params.get("args", "").split(" ") if params.get("args") else []
-            env = {k[4:]: v for k, v in params.items() if k.startswith("env_")}
-            mcp_server["env"] = env
+            mcp_server["env"] = _prefixed("env_")
         else:
             mcp_server["url"] = params.get("url", "")
-            headers = {k[7:]: v for k, v in params.items() if k.startswith("header_")}
-            mcp_server["headers"] = headers
-            mcp_params = {k[6:]: v for k, v in params.items() if k.startswith("param_")}
-            mcp_server["params"] = mcp_params
+            mcp_server["headers"] = _prefixed("header_")
+            mcp_server["params"] = _prefixed("param_")
         result.append(mcp_server)
     return result
 
@@ -217,6 +254,39 @@ def _refresh_toolbox_if_db(mcp_type: str) -> None:
         logger.exception("MCP Toolbox reload failed: %s", exc)
 
 
+def _reject_disabled_stdio(transport: str) -> None:
+    """403 when a client tries to save an stdio MCP config on a deployment
+    that has not opted into the stdio transport (see stdio_transport_enabled).
+    """
+    if transport == "stdio" and not stdio_transport_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "The stdio MCP transport is disabled on this deployment. "
+                "Set MCP_STDIO_ENABLED=1 to enable local MCP servers."
+            ),
+        )
+
+
+def _require_admin_for_stdio(transport: str, current_user) -> None:
+    """403 when a non-administrator tries to save/update an stdio MCP config.
+
+    The stdio transport launches a local command, so it is restricted to
+    administrators even on a deployment that has opted in (see
+    stdio_transport_enabled / _reject_disabled_stdio).
+    """
+    if transport == "stdio":
+        from apowerb.helpers.ownership import is_admin
+
+        if not is_admin(current_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "The stdio MCP transport is restricted to administrators."
+                ),
+            )
+
+
 @router.post("/mcp_configs", tags=["tools"])
 async def save_mcp_config(
     mcp_data: dict,
@@ -225,6 +295,8 @@ async def save_mcp_config(
     """Save an MCP server configuration as a reusable tool_config."""
     config_name = mcp_data.get("config_name", mcp_data.get("name", "MCP Server"))
     transport = mcp_data.get("transport", "http")
+    _reject_disabled_stdio(transport)
+    _require_admin_for_stdio(transport, current_user)
     mcp_type = mcp_data.get("mcp_type", "")
     tool_params = _build_mcp_tool_params(mcp_data)
 
@@ -251,6 +323,9 @@ async def update_mcp_config(
     """Update an existing MCP config (rebuilds tool_config_params from the
     payload, re-encrypts, and refreshes the toolbox if it is a DB config).
     """
+    transport = mcp_data.get("transport", "http")
+    _reject_disabled_stdio(transport)
+    _require_admin_for_stdio(transport, current_user)
     config_name = mcp_data.get("config_name", mcp_data.get("name", "MCP Server"))
     mcp_type = mcp_data.get("mcp_type", "")
     tool_params = _build_mcp_tool_params(mcp_data)

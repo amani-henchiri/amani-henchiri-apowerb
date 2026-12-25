@@ -16,10 +16,37 @@ from apowerb.core.agent_helpers.default_llm import (
     is_default_llm_model,
     resolve_model_credentials,
 )
+from apowerb.core.agent_helpers.reasoning_strip import CleaningLiteLLMClient
 from apowerb.helpers.encryptor import decrypt_value_in_dict
+from apowerb.helpers.gemini_models import effective_gemini_model, is_gemini_3_or_newer
+from apowerb.helpers.model_names import (
+    default_api_base,
+    is_edenai_model,
+    openai_compat_model_name,
+)
 
 
 logger = setup_logging(__name__)
+
+
+def litellm_call_kwargs(model: str, params: dict) -> dict:
+    """model / api_base / api_key / api_version to call litellm with for an agent.
+
+    The route build_litellm_model gives the agent, for direct litellm calls
+    (session title, JSON repair): ``params`` are the agent's resolved model
+    params (key decrypted, thaink2 default model already substituted).
+    """
+    model = effective_gemini_model(model)  # meme nom que l agent (alias 2.5-flash)
+    api_base = params.get("model_api_base") or default_api_base(model)
+    kwargs: dict = {"model": openai_compat_model_name(model) if api_base else model}
+    if api_base:
+        kwargs["api_base"] = api_base
+    if params.get("model_api_key"):
+        kwargs["api_key"] = params["model_api_key"]
+    api_version = params.get("model_api_version") or params.get("api_version")
+    if api_version:
+        kwargs["api_version"] = api_version
+    return kwargs
 
 
 def build_litellm_model(agent_details: dict, temperature: float | None) -> LiteLlm:
@@ -51,51 +78,77 @@ def build_litellm_model(agent_details: dict, temperature: float | None) -> LiteL
         agent_details = {**agent_details, "agent_model": agent_model}
         logger.info(f"[TO_AGENT] Using thaink2 default model -> {agent_model}")
 
+    # Modeles Gemini deprecies renommes ici (cf helpers/gemini_models) ; Gemini 3
+    # ignore puis refuse temperature/top_p/top_k.
+    _effective_model = effective_gemini_model(agent_details["agent_model"])
+    if _effective_model != agent_details["agent_model"]:
+        logger.info(f"[TO_AGENT] {agent_details['agent_model']} deprecie -> {_effective_model}")
+        agent_details = {**agent_details, "agent_model": _effective_model}
+    if is_gemini_3_or_newer(agent_details["agent_model"]):
+        _litellm_kwargs.pop("temperature", None)
+
     model_api_base = agent_model_params.get("model_api_base")
     model_api_key = agent_model_params.get("model_api_key")
+    model_api_version = agent_model_params.get("model_api_version") or agent_model_params.get(
+        "api_version"
+    )
 
     logger.info(
         f"[TO_AGENT] model_api_base={'set' if model_api_base else 'not set'}, model_api_key={'set' if model_api_key else 'not set'}"
     )
 
-    # Default OVH Mistral endpoint
-    if not model_api_base and agent_details["agent_model"].startswith("mistral/"):
-        model_api_base = "https://mistral-small-3-2-24b-instruct-2506.endpoints.kepler.ai.cloud.ovh.net/api/openai_compat/v1"
-        logger.info(
-            f"[TO_AGENT] Using default OVH Mistral endpoint: {model_api_base}"
-        )
+    # Endpoint que le prefixe du modele implique (catalogue OVH Mistral,
+    # passerelle Eden AI). Un `model_api_base` pose sur l'agent reste
+    # prioritaire, pour qu'un compte sur une autre region pointe le sien.
+    if not model_api_base:
+        model_api_base = default_api_base(agent_details["agent_model"])
+        if model_api_base:
+            logger.info(f"[TO_AGENT] Using default endpoint: {model_api_base}")
 
     if model_api_base:
-        _model_name = agent_details["agent_model"]
-        # When using a custom OpenAI-compat api_base, force the openai/ provider prefix
-        # so litellm uses the OpenAI tool-calling path instead of the Mistral SDK path.
-        if not _model_name.startswith("openai/"):
-            _model_name = "openai/" + _model_name.split("/", 1)[-1]
+        _model_name = openai_compat_model_name(agent_details["agent_model"])
+        _endpoint_kwargs = {
+            "api_base": model_api_base,
+            "api_key": model_api_key,
+        }
+        if model_api_version:
+            _endpoint_kwargs["api_version"] = model_api_version
         return LiteLlm(
             model=_model_name,
-            api_base=model_api_base,
-            api_key=model_api_key,
+            **_endpoint_kwargs,
             drop_params=True,
+            llm_client=CleaningLiteLLMClient(),
             **_litellm_kwargs,
         )
 
-    # For Gemini models, LiteLLM reads API key from env var, not api_key param
-    if model_api_key and agent_details["agent_model"].startswith("gemini/"):
-        os.environ["GEMINI_API_KEY"] = model_api_key
-    elif model_api_key:
+    # Pass the per-agent key as the api_key PARAM for every provider, Gemini
+    # included: litellm routes it to the Gemini provider (verified against the
+    # litellm bundled here). Writing it to os.environ["GEMINI_API_KEY"] was a
+    # cross-customer leak — a cached agent then called the model with the key of
+    # whichever agent was built last in the worker (measured 2026-09-29).
+    if model_api_key:
         _litellm_kwargs["api_key"] = model_api_key
+    if model_api_version:
+        _litellm_kwargs["api_version"] = model_api_version
     # Thinking Gemini REACTIVE (22/07/26) : la casse d'appariement __thought__
     # (incident 03/06, PR #196, thinking={"type":"disabled"}) etait une
     # regression google-adk 1.26.0 (#4650), corrigee >=1.27 : la signature
     # voyage desormais dans Part.thought_signature (round-trip complet).
-    # reasoning_effort="low" borne le cout ; les strips de litellm_config
-    # restent en filet anti-orphelins. Kill-switch sans redeploiement :
-    # GEMINI_REASONING_EFFORT=none (efficace sur gemini-2.5.x uniquement).
+    # reasoning_effort="low" borne le cout sur gemini-2.5 ; sur Gemini 3 le guide
+    # Google demande medium/high pour les agents a outils (sinon arret premature
+    # des appels d'outils). Les strips de litellm_config restent en filet
+    # anti-orphelins. Kill-switch sans redeploiement : GEMINI_REASONING_EFFORT
+    # (none n'eteint le thinking que sur gemini-2.5.x).
     if agent_details["agent_model"].startswith("gemini/"):
+        _default_effort = "medium" if is_gemini_3_or_newer(agent_details["agent_model"]) else "low"
         _litellm_kwargs["reasoning_effort"] = os.environ.get(
-            "GEMINI_REASONING_EFFORT", "low"
+            "GEMINI_REASONING_EFFORT", _default_effort
         )
-    return LiteLlm(model=agent_details["agent_model"], **_litellm_kwargs)
+    return LiteLlm(
+        model=agent_details["agent_model"],
+        llm_client=CleaningLiteLLMClient(),
+        **_litellm_kwargs,
+    )
 
 
 def validate_agent_model(agent_model: str, agent_model_params=None, agent_type: str | None = None) -> None:
@@ -131,6 +184,11 @@ def validate_agent_model(agent_model: str, agent_model_params=None, agent_type: 
                 "configures. Choisir un modele et fournir une cle API."
             )
         return
+    # Passerelle Eden AI : litellm ne connait pas le provider `edenai`, c'est
+    # une sentinelle que le builder resout en posant l'endpoint Eden AI. Sans
+    # cette ligne un agent edenai/ sans URL serait refuse a la creation.
+    if is_edenai_model(agent_model or ""):
+        return
     params = agent_model_params or {}
     if isinstance(params, str):
         try:
@@ -140,6 +198,15 @@ def validate_agent_model(agent_model: str, agent_model_params=None, agent_type: 
     if isinstance(params, dict) and params.get("model_api_base"):
         return  # endpoint custom OpenAI-compat -> valide par construction
     model = (agent_model or "").strip()
+    # Azure AI Foundry : chaque projet a son endpoint, il n'y a pas d'URL par
+    # defaut. litellm reconnait le provider, l'agent serait donc accepte puis
+    # en echec a chaque tour faute d'endpoint.
+    if model.startswith("azure_ai/") and not os.environ.get("AZURE_AI_API_BASE"):
+        raise ValueError(
+            "Azure AI Foundry demande l'URL du projet (model_api_base), ex "
+            "'https://<ressource>.services.ai.azure.com/models'. Le modele est "
+            "le nom du deploiement : 'azure_ai/<deploiement>'."
+        )
     try:
         from litellm import get_llm_provider
 
@@ -148,7 +215,7 @@ def validate_agent_model(agent_model: str, agent_model_params=None, agent_type: 
         raise ValueError(
             f"Modele '{model or '(vide)'}' invalide : litellm ne reconnait pas le "
             "provider. Prefixe le modele par un provider connu (ex "
-            "'gemini/gemini-2.5-flash', "
+            "'gemini/gemini-3.5-flash-lite', "
             "'mistral/Mistral-Small-3.2-24B-Instruct-2506', 'anthropic/claude-...', "
             "'openai/...'), ou renseigne un model_api_base pour un endpoint "
             "OpenAI-compat."
@@ -165,6 +232,18 @@ def apply_output_schema(instruction: str, output_schema, agent_name: str) -> str
         else output_schema
     ) or {}
     output_instruction = parsed.get("instruction", "")
+    if not output_instruction and (
+        isinstance(parsed.get("properties"), dict) or "type" in parsed
+    ):
+        # A bare JSON Schema (no "instruction" key) used to be dropped
+        # silently: the agent answered in prose and a workflow could not read
+        # {{agent1.field}}. Turn it into the instruction; the length cap below
+        # still applies.
+        output_instruction = (
+            "Respond with ONLY JSON matching this JSON Schema, no prose and "
+            "no code fence:\n"
+            + json.dumps(parsed, ensure_ascii=False)
+        )
     if (
         isinstance(output_instruction, str)
         and 0 < len(output_instruction) <= 2000

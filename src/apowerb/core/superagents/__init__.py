@@ -95,6 +95,17 @@ def _is_visible_to(template: dict, org_slugs: Iterable[str]) -> bool:
     return any(slug in visibility for slug in org_slugs)
 
 
+def _hidden_template_ids() -> set[str]:
+    """Template ids the deployment keeps out of the picker.
+
+    Read from ``settings.superagent_hidden_templates`` (comma-separated).
+    Only the picker list honours it: resolving a template by id, which an
+    agent created from it relies on, never does.
+    """
+    raw = get_settings().superagent_hidden_templates or ""
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
 def list_superagent_templates(
     user: "user_schemas.User | None" = None,
 ) -> list[dict]:
@@ -107,7 +118,12 @@ def list_superagent_templates(
     if user is None:
         return list(_build_templates())
     org_slugs = _user_org_slugs(user)
-    return [t for t in _build_templates() if _is_visible_to(t, org_slugs)]
+    hidden = _hidden_template_ids()
+    return [
+        t
+        for t in _build_templates()
+        if _is_visible_to(t, org_slugs) and t["template_id"] not in hidden
+    ]
 
 
 def get_superagent_template(
@@ -123,6 +139,26 @@ def get_superagent_template(
         if org_slugs is None or _is_visible_to(t, org_slugs):
             return t
     return None
+
+
+def offer_default_llm(template: dict) -> dict:
+    """Template as offered in the picker: on the server's default LLM when it has one.
+
+    Templates declare an Anthropic model. A server without an Anthropic key
+    cannot run it: an agent created with that model fails at its first
+    message. When the server serves ``thaink2/default`` (DEFAULT_LLM_MODEL +
+    DEFAULT_LLM_API_KEY), the picker proposes it instead -- the user can still
+    pick another provider in the form. Returns a copy: the registry keeps the
+    declared model for internal paths.
+    """
+    from apowerb.core.agent_helpers.default_llm import (
+        DEFAULT_LLM_MODEL_ID,
+        default_llm_available,
+    )
+
+    if not default_llm_available():
+        return template
+    return {**template, "agent_model": DEFAULT_LLM_MODEL_ID}
 
 
 def _canonical_hash_payload(template: dict) -> bytes:
@@ -207,6 +243,10 @@ def diff_agent_against_template(
                 t for t in agent_value
                 if not (isinstance(t, str) and t.startswith("tool_config"))
             ]
+            # Most templates only declare ``recommended_tools`` (resolved at
+            # runtime) and no ``agent_tools``: an agent created from them
+            # stores an empty list, which is not a divergence from "none".
+            template_value = template_value or []
         if agent_value != template_value:
             drift_fields.append(field)
 

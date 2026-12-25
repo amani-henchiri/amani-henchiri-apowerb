@@ -13,7 +13,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from fastapi import FastAPI, HTTPException, status
 from fastapi.testclient import TestClient
 
@@ -51,16 +50,16 @@ class _FakeSession:
         self._scalar = scalar
         self._added: list = []
         self._deleted: list = []
+        self._statements: list = []
         self.committed = False
 
     async def scalar(self, stmt):
         return self._scalar
 
     async def execute(self, stmt):
+        self._statements.append(stmt)
         res = MagicMock()
-        res.scalar_one_or_none = MagicMock(
-            return_value=self._scalar_one_or_none
-        )
+        res.scalar_one_or_none = MagicMock(return_value=self._scalar_one_or_none)
         res.scalars = MagicMock(
             return_value=MagicMock(all=MagicMock(return_value=self._scalars_all))
         )
@@ -81,7 +80,12 @@ class _FakeSession:
         self._deleted.append(obj)
 
 
-def _build_app(session: _FakeSession, *, user_id: int | None = USER_A_ID, email: str | None = USER_A_EMAIL):
+def _build_app(
+    session: _FakeSession,
+    *,
+    user_id: int | None = USER_A_ID,
+    email: str | None = USER_A_EMAIL,
+):
     from apowerb.auth.dependencies import get_current_user
     from apowerb.helpers.database import get_db
     from apowerb.routers.webhooks import router
@@ -156,6 +160,7 @@ class TestCreateSubscriptionHappyPath:
         saved_sub.resource = "me/mailFolders('Inbox')/messages"
         saved_sub.change_type = "created"
         saved_sub.agent_id = 1
+        saved_sub.consumer = "agent"
         saved_sub.agent_message_template = None
         saved_sub.status = "active"
         saved_sub.expiration_datetime = datetime.now(timezone.utc)
@@ -221,9 +226,7 @@ class _TwoLookupsFakeSession:
         res = MagicMock()
         val = self._lookups.pop(0) if self._lookups else None
         res.scalar_one_or_none = MagicMock(return_value=val)
-        res.scalars = MagicMock(
-            return_value=MagicMock(all=MagicMock(return_value=[]))
-        )
+        res.scalars = MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))
         res.scalar_one = MagicMock(return_value=val)
         res.rowcount = 0
         return res
@@ -264,6 +267,43 @@ class TestCrossOwnerDelete:
 
         resp = client.delete("/api/webhooks/subscriptions/5")
         assert resp.status_code == 403, resp.text
+
+
+# ---------------------------------------------------------------------------
+# 3c. Delete happy path — child logs are detached, never deleted, before the
+#     subscription goes (roadmap#105: a delete relying on a DB FK cascade
+#     returned 500 on older instances; incident 2026-11-09: the cascade, or
+#     the explicit DELETE that replaced it, erased the client's history).
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteSubscriptionHappyPath:
+    def test_delete_detaches_child_logs_before_subscription(self):
+        sub = MagicMock()
+        sub.id = 11
+        sub.user_id = USER_A_ID
+        # Neither provider branch runs: not gmail, and no external id -> the
+        # test isolates the DB statements, which is what the regression is about.
+        sub.provider = "microsoft_outlook"
+        sub.subscription_id = None
+
+        session = _FakeSession(scalar_one_or_none=sub)
+        app = _build_app(session)  # alice owns it
+        client = TestClient(app, raise_server_exceptions=False)
+
+        resp = client.delete("/api/webhooks/subscriptions/11")
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json().get("success") is True
+        assert session.committed is True
+        assert sub in session._deleted
+        seen = [str(s).lower() for s in session._statements]
+        assert any(s.startswith("update") and "webhook_logs" in s for s in seen), (
+            f"expected the logs to be detached by an UPDATE; statements seen: {seen}"
+        )
+        assert not any("delete from" in s and "webhook_logs" in s for s in seen), (
+            f"the execution history must never be deleted; statements seen: {seen}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -341,9 +381,7 @@ class _ExpiringSubscription:
             "provider",
             "subscription_id",
         ):
-            raise RuntimeError(
-                "MissingGreenlet: ORM attribute accessed after commit"
-            )
+            raise RuntimeError("MissingGreenlet: ORM attribute accessed after commit")
         try:
             return object.__getattribute__(self, "_attrs")[name]
         except KeyError as exc:
@@ -436,7 +474,6 @@ class TestGmailIncomingSignatureInvalid:
         assert resp.status_code == 401, resp.text
 
 
-
 # ---------------------------------------------------------------------------
 # 6. GET /api/webhooks/logs/{log_id}
 # ---------------------------------------------------------------------------
@@ -503,4 +540,3 @@ class TestGetLogById:
 
         resp = client.get("/api/webhooks/logs/2362")
         assert resp.status_code == 401, resp.text
-

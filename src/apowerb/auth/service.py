@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError
 from fastapi import Request, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -213,7 +214,7 @@ async def reset_password(
     """
     try:
         payload = jwt.decode(token, get_secret_key(), algorithms=[get_algorithm()])
-    except JWTError as exc:
+    except InvalidTokenError as exc:
         raise exceptions.InvalidCredentials("Invalid or expired token") from exc
 
     if payload.get("type") != PASSWORD_RESET_TOKEN_TYPE:
@@ -258,7 +259,7 @@ async def send_verification_email(email: str, db: AsyncSession) -> None:
     if user is None or user.email_verified:
         return
     token = generate_verify_token(user.email)
-    verify_url = f"{settings.app_public_url.rstrip("/")}/auth/verify-email?token={token}"
+    verify_url = f"{settings.app_public_url.rstrip('/')}/auth/verify-email?token={token}"
     hours = settings.email_verify_token_expire_hours
     html = system_mailer.render_branded_email(
         heading="Confirme ton adresse e-mail",
@@ -277,7 +278,7 @@ async def verify_email_token(token: str, db: AsyncSession) -> None:
     """Consume an email_verify token -> set email_verified=True. Idempotent."""
     try:
         payload = jwt.decode(token, get_secret_key(), algorithms=[get_algorithm()])
-    except JWTError as exc:
+    except InvalidTokenError as exc:
         raise exceptions.InvalidCredentials("Invalid or expired token") from exc
     if payload.get("type") != EMAIL_VERIFY_TOKEN_TYPE:
         raise exceptions.InvalidCredentials("Invalid token type")

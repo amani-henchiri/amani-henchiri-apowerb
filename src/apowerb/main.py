@@ -12,14 +12,18 @@ from starlette.responses import JSONResponse
 import typer
 import uvicorn
 import os
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError
 
 from apowerb.core.invocation_context import set_current_invoker
+from apowerb.middleware.adk_identity import ADKLiveAuthMiddleware, foreign_user_id
 
 # load th2agent routers
 from apowerb.routers.tools import router as tools_router
 from apowerb.routers.agents import router as agents_router
 from apowerb.routers.agent_reload import router as agent_reload_router
+from apowerb.routers.agent_memory import router as agent_memory_router
+from apowerb.memory.service import MEMORY_SERVICE_URI, register_memory_service
 from apowerb.routers.runs import router as runs_router
 from apowerb.routers.adk_runner import router as adk_runner_router
 from apowerb.routers.artifacts import router as artifacts_router
@@ -50,11 +54,19 @@ from apowerb.routers.share import router as share_router
 from apowerb.routers.skills import router as skills_router
 from apowerb.routers.audio_stream import router as audio_stream_router
 from apowerb.routers.workflows import router as workflows_router
+from apowerb.routers.workflow_defs import router as workflow_defs_router
+from apowerb.routers.workflow_triggers import router as workflow_triggers_router
+from apowerb.routers.hooks import router as hooks_router
 from apowerb.routers.health import router as health_router
+from apowerb.routers.bug_reports import router as bug_reports_router
 from apowerb.helpers.integrations_migration import ensure_integrations_table
 from apowerb.helpers.webhook_migration import ensure_webhook_subscriptions_table, ensure_webhook_subscriptions_columns
-from apowerb.helpers.webhook_log_migration import ensure_webhook_logs_table
+from apowerb.helpers.webhook_log_migration import (
+    ensure_webhook_logs_table,
+    ensure_webhook_logs_columns,
+)
 from apowerb.helpers.notification_migration import ensure_notifications_table
+from apowerb.helpers.bug_report_migration import ensure_bug_reports_table
 from apowerb.helpers.business_intelligence_migration import ensure_business_intelligence_table
 from apowerb.helpers.share_migration import ensure_shared_conversations_columns
 from apowerb.helpers.oauth_states_migration import ensure_oauth_states_table
@@ -66,12 +78,15 @@ from apowerb.bi.charts.router import (
 )
 from apowerb.bi.dashboards.router import router as dashboards_router
 from apowerb.bi.data.router import router as data_router
+from apowerb.bi.spec.router import router as dashboard_spec_router
 from apowerb.bi.stats_router import router as bi_stats_router
 from apowerb.bi.data.upload_router import router as bi_upload_router
 from apowerb.bi.data.dataset_router import router as bi_dataset_router
 from apowerb.routers.models import router as models_router
 from apowerb.bi.refresh_router import router as bi_refresh_router
 from apowerb.bi.chart_refresh_router import router as bi_chart_refresh_router
+from apowerb.routers.forecast import router as forecast_router
+from apowerb.routers.bi_digest import router as bi_digest_router
 
 from apowerb.configs.settings import get_settings
 from apowerb.helpers.api_schema import hide_api_schema, publishes_api_schema
@@ -89,6 +104,7 @@ from apowerb.helpers.user_migration import ensure_user_columns
 from apowerb.helpers.core_tables import ensure_core_tables
 from apowerb.helpers.default_superadmin import ensure_default_superadmin
 from apowerb.admin.migration import ensure_admin_tables, ensure_superadmin_grant
+from apowerb.core.config_admin.migration import ensure_config_admin_tables
 from apowerb.helpers.store_migrations import ensure_store_tables
 from apowerb.core.adk_agent_builder import ensure_agent_modules
 
@@ -148,7 +164,11 @@ def bootstrap(force: bool = False) -> None:
     ensure_webhook_subscriptions_table()
     ensure_webhook_subscriptions_columns()
     ensure_webhook_logs_table()
+    # Apres la creation : une base plus ancienne que les colonnes du
+    # modele resterait sinon incomplete pour toujours.
+    ensure_webhook_logs_columns()
     ensure_notifications_table()
+    ensure_bug_reports_table()
     ensure_business_intelligence_table()
     ensure_shared_conversations_columns()
     ensure_oauth_states_table()
@@ -169,6 +189,11 @@ def bootstrap(force: bool = False) -> None:
     # variable d'environnement, deux gestes distincts, d'ou les deux noms.
     ensure_admin_tables()
     ensure_superadmin_grant()
+
+    # Les deux tables de l'écran de configuration. Après le panneau, et
+    # pas avant : le verrou d'écriture lit `admin_superadmin`, que les
+    # deux appels ci-dessus viennent de créer et de peupler.
+    ensure_config_admin_tables()
 
     # Qui peut lire les sessions d'autrui. Le noyau porte desormais la notion
     # de superadmin, donc il repond lui-meme au lieu d'attendre une brique.
@@ -204,6 +229,21 @@ def bootstrap(force: bool = False) -> None:
 
     # Charts BI : lecture en base, donc au boot et pas à l'import.
     _load_charts_on_startup()
+
+    # Tampon des lignes de log par identifiant de requête, qui alimente
+    # les signalements de bug. Branché ici et pas à l'import : il pose un
+    # handler sur le logger racine, et un import ne doit pas modifier la
+    # configuration de journalisation du processus appelant.
+    #
+    # Le niveau est WARNING : ce sont les lignes qui prouvent un défaut.
+    # Descendre à INFO remplirait le tampon de bruit et ferait sortir de
+    # la fenêtre l'erreur qu'on cherche.
+    try:
+        from apowerb.bug_reports.log_buffer import install as _install_bug_log_buffer
+
+        _install_bug_log_buffer()
+    except Exception as _exc:  # pragma: no cover - confort, jamais bloquant
+        print(f"[WARNING] Bug-report log buffer not installed: {_exc}")
 
     _BOOTSTRAPPED = True
 
@@ -283,10 +323,10 @@ class ADKAuthMiddleware(BaseHTTPMiddleware):
                 # refresh tokens MUST NOT be usable here; they have a
                 # dedicated /run_from_refresh_token endpoint.
                 if payload.get("type") != "access":
-                    raise JWTError("Invalid token type")
+                    raise InvalidTokenError("Invalid token type")
                 if payload.get("sub") is None:
-                    raise JWTError("Missing identity claim")
-            except JWTError:
+                    raise InvalidTokenError("Missing identity claim")
+            except InvalidTokenError:
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "Could not validate credentials"},
@@ -301,6 +341,14 @@ class ADKAuthMiddleware(BaseHTTPMiddleware):
             # this the send falls back to the racy global AGENT_OWNER and mails
             # go out from the wrong mailbox (incident 2026-07-03).
             set_current_invoker(payload["sub"])
+            # A valid token is not enough: ADK takes the user from the request
+            # (path or body), so it must be the token's user -- same rule as
+            # the /api/adk wrapper's enforce_user_id_match.
+            if await foreign_user_id(request, payload["sub"]) is not None:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Forbidden: user_id does not match authenticated user"},
+                )
         return await call_next(request)
 
 api_host = "127.0.0.1"
@@ -334,6 +382,11 @@ _SESSION_DB_URI = (
 # enregistre a la main via register_s3_artifact_service().
 register_s3_artifact_service()
 
+# Memoire entre conversations (apowerb/roadmap#82) : sans memory_service_uri,
+# ADK retombe sur InMemoryMemoryService (RAM, par worker, jamais alimentee).
+# Stockee dans la base applicative, rangee par agent ET par utilisateur.
+register_memory_service()
+
 
 def _split_csv(value: str) -> list[str]:
     return [v.strip() for v in value.split(",") if v.strip()]
@@ -350,7 +403,7 @@ app = get_fast_api_app(
     web=False,  # True
     logo_text="welcome to thaink2 agentic platform",
     logo_image_url="https://raw.githubusercontent.com/thaink2/thaink2publicimages/main/thaink2_logo_circle.png",
-    # memory_service_uri="rag://",  # Disabled: RAG corpus was empty
+    memory_service_uri=MEMORY_SERVICE_URI,
     session_service_uri=_SESSION_DB_URI,
     # Borne le pool ADK (sinon 15 conns/worker via create_async_engine) : la
     # base defaultdb est PARTAGEE (celle d'un client incluse, max 100 conns). 5/worker.
@@ -390,6 +443,11 @@ app = get_fast_api_app(
 from apowerb.core.agent_helpers.run_config_patch import apply_adk_run_config_patch
 apply_adk_run_config_patch()
 
+# Every worker checks the agent against the database before serving its cached
+# runner: a write only invalidates the cache of the process that served it.
+from apowerb.core.agent_runtime_sync import keep_runners_in_sync
+_AdkServer.get_runner_async = keep_runners_in_sync(_AdkServer.get_runner_async)
+
 # Expose the captured ADK handles on app.state so routers can reach them.
 app.state.adk_web_server = _ADK_HANDLES.get("web_server")
 app.state.adk_agent_loader = _ADK_HANDLES.get("agent_loader")
@@ -416,11 +474,26 @@ if not publishes_api_schema(settings):
     _logging.getLogger(__name__).info(
         "[SCHEMA] not published, routes removed: %s", _hidden
     )
+# Comptage des jetons et plafond du modèle mutualisé : noyau depuis le
+# 09/09/26. Enregistré AVANT l'overlay, pour que le noyau se réserve les
+# capacités et qu'une brique restée sur l'ancien découpage ne double pas le
+# comptage. Aucun accès base ici : la migration est un crochet de démarrage.
+from apowerb.core.extensions.registry import registry as _core_registry  # noqa: E402
+from apowerb.core.usage_wiring import register_core_usage  # noqa: E402
+
+register_core_usage(_core_registry)
+
 # Câblage pur (routes + tools de l'overlay client) : doit rester à la
 # construction de l'app, avant l'inclusion des routers. Aucun accès base.
 from apowerb.core.extensions.loader import load_overlay  # noqa: E402
 load_overlay()
 register_exception_handlers(app)
+
+# A model provider that refuses a call (revoked key, quota) answers /run with
+# its category instead of an anonymous 500 -- see core/provider_errors.py.
+from apowerb.core.provider_errors import register_provider_error_handlers  # noqa: E402
+
+register_provider_error_handlers(app)
 
 
 # A path that resolved outside its base directory is a bad request, not a
@@ -465,6 +538,8 @@ from apowerb.helpers.request_id_middleware import RequestIdMiddleware
 
 # Protect Google ADK's native /run and /run_sse endpoints
 app.add_middleware(ADKAuthMiddleware)
+# /run_live is a WebSocket: BaseHTTPMiddleware above never sees it.
+app.add_middleware(ADKLiveAuthMiddleware)
 app.add_middleware(RequestIdMiddleware)
 
 # B19 — Prometheus scrape endpoint (ASGI sub-app, outside /api on purpose).
@@ -476,6 +551,7 @@ api_router.include_router(auth_router, prefix="/api")
 api_router.include_router(user_router, prefix="/api")
 api_router.include_router(agents_router, prefix="/api")
 api_router.include_router(agent_reload_router, prefix="/api")
+api_router.include_router(agent_memory_router, prefix="/api")
 api_router.include_router(tools_router, prefix="/api")
 api_router.include_router(runs_router, prefix="/api")
 api_router.include_router(adk_runner_router, prefix="/api/adk")
@@ -492,29 +568,40 @@ api_router.include_router(api_keys_router, prefix="/api")
 api_router.include_router(integrations_router, prefix="/api")
 api_router.include_router(webhooks_router, prefix="/api")
 api_router.include_router(notifications_router, prefix="/api")
+api_router.include_router(bug_reports_router, prefix="/api")
 api_router.include_router(emailing_router, prefix="/api")
 api_router.include_router(onedrive_browser_router)
 api_router.include_router(google_drive_browser_router)
 api_router.include_router(charts_router, prefix="/api/v1")
 api_router.include_router(dashboards_router, prefix="/api/v1")
+api_router.include_router(dashboard_spec_router, prefix="/api/v1")
 api_router.include_router(data_router, prefix="/api/v1")
 api_router.include_router(bi_stats_router, prefix="/api/v1")
 api_router.include_router(bi_upload_router, prefix="/api/v1")
 api_router.include_router(bi_dataset_router, prefix="/api/v1")
 api_router.include_router(bi_refresh_router, prefix="/api/v1")
 api_router.include_router(bi_chart_refresh_router, prefix="/api/v1")
+api_router.include_router(forecast_router, prefix="/api/v1")
+api_router.include_router(bi_digest_router, prefix="/api/v1")
 api_router.include_router(share_router, prefix="/api")
 api_router.include_router(skills_router, prefix="/api")
 api_router.include_router(models_router, prefix="/api")
 api_router.include_router(audio_stream_router, prefix="/api")
+api_router.include_router(workflow_defs_router, prefix="/api")
 api_router.include_router(workflows_router, prefix="/api")
+api_router.include_router(workflow_triggers_router, prefix="/api")
+# hooks_router : PUBLIC (aucun Depends(get_current_user) sur ses routes),
+# comme webhooks_router / rag_router ci-dessus — voir routers/hooks.py.
+api_router.include_router(hooks_router, prefix="/api")
 
 # `/api/admin`: users, groups, organisations, permissions. Every route is
 # admin-only, through the core's own `is_admin`, which normalises the role's
 # casing -- see `apowerb/admin/guard.py`.
 from apowerb.admin.router import router as admin_router
+from apowerb.core.config_admin.router import router as config_admin_router
 
 api_router.include_router(admin_router, prefix="/api")
+api_router.include_router(config_admin_router, prefix="/api")
 
 # Routeurs apportes par les briques branchees (TH2_EXTENSIONS). Montes apres
 # ceux du noyau, donc une brique ajoute des routes sans pouvoir masquer les
@@ -533,8 +620,10 @@ app.include_router(api_router)
 # Start background webhook subscription renewal loop + backlog drain
 from apowerb.scheduler.webhook_renewal import webhook_renewal_loop
 from apowerb.scheduler.events_retention import events_retention_loop
+from apowerb.scheduler.trace_retention import trace_retention_loop
 from apowerb.scheduler import backlog_worker
 from apowerb.scheduler.notifier_watch import notifier_watch_loop
+from apowerb.bug_reports.tracking import bug_report_watch_loop
 from apowerb.routers.webhook_handlers.outlook import process_webhook_log_row
 
 
@@ -577,6 +666,23 @@ async def _start_webhook_renewal():
         print(f"[STARTUP HOOK] notifier_watch_loop schedule raised: {e!r}", flush=True)
 
     try:
+        # Signalements : issues fermées sur GitHub → résolus, et alerte des
+        # superadministrateurs quand un bug attend plus de 48 h.
+        asyncio.create_task(bug_report_watch_loop())
+        print("[STARTUP HOOK] bug_report_watch_loop scheduled", flush=True)
+    except Exception as e:
+        print(f"[STARTUP HOOK] bug_report_watch_loop schedule raised: {e!r}", flush=True)
+
+    try:
+        # Memoire des agents : purge quotidienne au-dela de MEMORY_RETENTION_DAYS.
+        from apowerb.memory.retention import memory_retention_loop
+
+        asyncio.create_task(memory_retention_loop())
+        print("[STARTUP HOOK] memory_retention_loop scheduled", flush=True)
+    except Exception as e:
+        print(f"[STARTUP HOOK] memory_retention_loop schedule raised: {e!r}", flush=True)
+
+    try:
         retention_task = asyncio.create_task(events_retention_loop())
 
         def _on_retention_done(task: asyncio.Task) -> None:
@@ -595,6 +701,24 @@ async def _start_webhook_renewal():
         print(f"[STARTUP HOOK] events_retention_loop schedule raised: {e!r}", flush=True)
 
     try:
+        trace_task = asyncio.create_task(trace_retention_loop())
+
+        def _on_trace_retention_done(task: asyncio.Task) -> None:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                print(
+                    f"[STARTUP HOOK] trace_retention_loop crashed: {exc!r}",
+                    flush=True,
+                )
+
+        trace_task.add_done_callback(_on_trace_retention_done)
+        print("[STARTUP HOOK] trace_retention_loop scheduled", flush=True)
+    except Exception as e:
+        print(f"[STARTUP HOOK] trace_retention_loop schedule raised: {e!r}", flush=True)
+
+    try:
         # Drain webhook_logs queue one row at a time. Serialising agent
         # runs here is what keeps the Gemini per-minute input-token
         # quota from saturating when several Graph notifications land
@@ -610,6 +734,24 @@ async def _start_webhook_renewal():
         print("[STARTUP HOOK] ensure_seed_agents ok", flush=True)
     except Exception as e:
         print(f"[WARNING] Seed agent import failed (non-fatal): {e}", flush=True)
+
+    try:
+        # Triggers "schedule" : boucle de tick locale (pas d'orchestrateur
+        # externe propre à réutiliser ici — voir core/flow_scheduler.py).
+        from apowerb.core import flow_scheduler
+        flow_scheduler.start()
+        print("[STARTUP HOOK] flow_scheduler.start() scheduled", flush=True)
+    except Exception as e:
+        print(f"[STARTUP HOOK] flow_scheduler.start() raised: {e!r}", flush=True)
+
+    try:
+        # Résumés périodiques et alertes KPI des tableaux de bord BI.
+        from apowerb.scheduler import bi_digest
+
+        bi_digest.start()
+        print("[STARTUP HOOK] bi_digest.start() scheduled", flush=True)
+    except Exception as e:
+        print(f"[STARTUP HOOK] bi_digest.start() raised: {e!r}", flush=True)
 
     print("[STARTUP HOOK] _start_webhook_renewal done", flush=True)
 
@@ -647,6 +789,14 @@ from apowerb.configs.observability import (  # noqa: E402
     flush_observability,
 )
 
+# Same moment, same reason: Langfuse attaches to the tracer provider ADK
+# installs at server startup. Earlier, it would install its own and ADK's
+# would be refused.
+from apowerb.configs.langfuse_tracing import (  # noqa: E402
+    enable_langfuse_tracing,
+    flush_langfuse_tracing,
+)
+
 _inner_lifespan = getattr(app.router, "lifespan_context", None)
 
 
@@ -682,6 +832,7 @@ async def _wrapped_lifespan(scope_app):
         try:
             async with _inner_lifespan(scope_app):
                 bridge_logs_to_collector()
+                enable_langfuse_tracing()
                 await _start_webhook_renewal()
                 yield
         except TypeError:
@@ -690,15 +841,18 @@ async def _wrapped_lifespan(scope_app):
             # before giving up.
             async with _inner_lifespan():
                 bridge_logs_to_collector()
+                enable_langfuse_tracing()
                 await _start_webhook_renewal()
                 yield
     else:
         bridge_logs_to_collector()
+        enable_langfuse_tracing()
         await _start_webhook_renewal()
         yield
     # Records are batched: without this the last window is lost, and that is
     # exactly the window explaining why the process is going away.
     flush_observability()
+    flush_langfuse_tracing()
     print("[STARTUP HOOK via lifespan wrapper] exited", flush=True)
 
 
@@ -753,8 +907,8 @@ def serve(
         True, "--reload/--no-reload", help="Enable auto-reload"
     ),
 ):
-    """Start the th2agent FastAPI server."""
-    typer.echo(f"Starting th2agent server on {host}:{port}")
+    """Start the apowerb FastAPI server."""
+    typer.echo(f"Starting apowerb server on {host}:{port}")
     uvicorn.run("apowerb.main:app", host=host, port=port, reload=reload)
 
 

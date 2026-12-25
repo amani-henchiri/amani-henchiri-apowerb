@@ -12,12 +12,25 @@ internally via ``_run_async``.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import contextlib
 import json
 import threading
 import re
 from logging import getLogger
 from typing import Any
+
+from apowerb.schema.forecast_schema import MAX_DATA_ROWS
+from apowerb.tools_store.portfolio import api_call
+from apowerb.tools_store.portfolio.bi_datasets import (
+    _agent_db_connection,
+    _load_agent_sql_rows,
+    _load_owned_dataset_rows,
+    _load_uploaded_file_rows,
+    _materialize_uploaded_file_dataset,
+    _query_owned_dataset,
+    validate_forecast_columns,
+)
 
 logger = getLogger(__name__)
 
@@ -38,6 +51,9 @@ _UUID_RE = re.compile(
 # whitespace/boundary. The old check required a trailing SPACE
 # ("select "), so a model emitting "SELECT\n  ..." (newline, very common)
 # skipped DB-connection auto-detection and produced a source-less chart.
+# Rows of a dataset query handed back to the agent with the chart.
+_MAX_RETURNED_ROWS = 100
+
 _SQL_START_RE = re.compile(r"\s*(select|with|show|describe)\b", re.IGNORECASE)
 
 
@@ -106,7 +122,9 @@ def _run_async(coro):
             except Exception as e:
                 exception = e
 
-        t = threading.Thread(target=_run)
+        # A new thread starts with an empty context: run in a copy of ours so
+        # the coroutine sees the invocation's agent identity (ContextVars).
+        t = threading.Thread(target=contextvars.copy_context().run, args=(_run,))
         t.start()
         t.join(timeout=30)
         if t.is_alive():
@@ -183,8 +201,9 @@ async def _async_create_chart(
     connection_config_id: str,
     config: str,
     owner_email: str,
+    dataset_id: str = "",
 ) -> dict:
-    from apowerb.bi.charts.core import ChartType, DataSource, AggregationFunc
+    from apowerb.bi.charts.core import ChartOrigin, ChartType, DataSource, AggregationFunc, SourceType
     from apowerb.bi.charts.schemas import ChartCreateRequest, DataSourceSchema
     from apowerb.bi.charts.service import ChartConflictError, ChartService
     from apowerb.bi.db_stores import DatabaseChartStore
@@ -216,6 +235,31 @@ async def _async_create_chart(
     # Build group_by list
     group_by_list = [g.strip() for g in group_by.split(",") if g.strip()] if group_by else []
 
+    # An imported dataset is not a table of the agent's database: run the
+    # query on the dataset itself and chart the stored result. The chart data
+    # service applies neither group_by nor aggregation, so the aggregation has
+    # to happen here. The dataset is a static CSV, so a snapshot loses nothing.
+    source_type = None
+    source_limit = None
+    data_rows: list[dict] | None = None
+    if dataset_id:
+        if connection_config_id:
+            return {"success": False, "error": (
+                "Pass either dataset_id (an imported dataset) or connection_config_id "
+                "(a database), not both."
+            )}
+        queried = await _query_owned_dataset(dataset_id, query, owner_email)
+        if not queried["success"]:
+            return {"success": False, "error": queried["error"]}
+        data_rows = queried["rows"]
+        if not data_rows:
+            return {"success": False, "error": "The query returned no rows: the chart was NOT created."}
+        stored_id = await _async_store_rows_dataset(
+            data_rows, name, owner_email, organization_id, project_id, origin="chart_query",
+        )
+        query, connection_config_id = f"csv://{stored_id}", ""
+        source_type, source_limit = SourceType.CSV, len(data_rows)
+
     # Owner used to load the DB connection config when validating the query
     # below. Defaults to the chart owner; overridden to the agent's owner when
     # we auto-detect the connection config (that is who the config is scoped to).
@@ -223,31 +267,16 @@ async def _async_create_chart(
 
     # Auto-detect connection_config_id for SQL queries.
     # When the query looks like SQL (SELECT, WITH, etc.) and no explicit
-    # connection_config_id was given, try to find the agent's DB tool config.
-    if not connection_config_id and query:
-        if _looks_like_sql(query):
-            import os
-            agent_id = os.getenv("ROOT_AGENT_ID", "")
-            if agent_id:
-                try:
-                    from apowerb.core.agent_helpers import get_agent_details
-                    details = get_agent_details(int(agent_id))
-                    tools_raw = details.get("agent_tools", "[]")
-                    tools_list = json.loads(tools_raw) if isinstance(tools_raw, str) else (tools_raw or [])
-                    # Scope the tool_config lookup to the agent's owner so we
-                    # never pick up a foreign tenant's DB config.
-                    agent_owner = details.get("owner_id") or os.getenv("AGENT_OWNER", "")
-                    for t in tools_list:
-                        if isinstance(t, str) and t.startswith("tool_config"):
-                            from apowerb.tools_store.tools_helpers import load_tool_config_params
-                            tname, _ = load_tool_config_params(t, owner_id=agent_owner)
-                            if tname and "database" in str(tname).lower():
-                                connection_config_id = t
-                                _probe_owner = agent_owner or owner_email
-                                logger.info(f"[BI] Auto-detected connection_config_id={t} for SQL query")
-                                break
-                except Exception as e:
-                    logger.warning(f"[BI] Could not auto-detect connection_config_id: {e}")
+    # connection_config_id was given, use the agent's DB tool config, looked
+    # up for the agent's owner so a foreign tenant's config is never picked.
+    if not connection_config_id and query and _looks_like_sql(query):
+        try:
+            found = _agent_db_connection()
+            if found:
+                connection_config_id, _probe_owner = found
+                logger.info(f"[BI] Auto-detected connection_config_id={connection_config_id} for SQL query")
+        except Exception as e:
+            logger.warning(f"[BI] Could not auto-detect connection_config_id: {e}")
 
     # Validate a SQL query BEFORE persisting. A chart whose query errors only
     # surfaces later as an opaque HTTP 502 at render time (and the bad chart
@@ -279,9 +308,14 @@ async def _async_create_chart(
                     "success": False,
                     "error": (
                         f"The chart query failed to execute, so the chart was NOT created: {exc}. "
-                        "Do not hand-write SQL against an assumed schema: call tool_text_to_sql "
-                        "with the user's question to get a query grounded in the real database "
-                        "schema, then pass its sql_query to tool_create_chart."
+                        "If the data is an imported dataset (see tool_list_datasets), it is not a "
+                        "table of this database: call tool_create_chart again with its dataset_id "
+                        "and a query FROM dataset, e.g. SELECT strftime(date_trunc('month', "
+                        "<date column>), '%Y-%m') AS month, SUM(<amount column>) AS total "
+                        "FROM dataset GROUP BY 1 ORDER BY 1 (real column names from "
+                        "tool_describe_dataset). For a table of this database, do not hand-write "
+                        "SQL against an assumed schema: call tool_text_to_sql with the user's "
+                        "question, then pass its sql_query to tool_create_chart."
                     ),
                 }
             logger.warning("[BI] chart query validation skipped (non-SQL error): %s", exc)
@@ -292,6 +326,7 @@ async def _async_create_chart(
         group_by=group_by_list,
         time_field=time_field or None,
         connection_config_id=connection_config_id or None,
+        **({"source_type": source_type, "limit": source_limit} if source_type else {}),
     )
 
     async def _create_with_name(chart_name: str):
@@ -311,7 +346,7 @@ async def _async_create_chart(
                 project_id=project_id,
                 config=config_dict,
             )
-            return await svc.create(req, created_by=owner_email)
+            return await svc.create(req, created_by=owner_email, origin=ChartOrigin.CHAT)
 
     try:
         chart = await _create_with_name(name)
@@ -323,7 +358,7 @@ async def _async_create_chart(
         # re-asking a chart simply makes a new one.
         import uuid
         chart = await _create_with_name(f"{name}-{uuid.uuid4().hex[:6]}")
-    return {
+    created = {
         "success": True,
         "chart_id": chart.id,
         "name": chart.name,
@@ -331,6 +366,12 @@ async def _async_create_chart(
         "chart_type": chart.chart_type.value,
         "message": f"Chart '{chart.title}' created successfully.",
     }
+    if data_rows is not None:
+        # The figures themselves, so the agent can quote them in its answer
+        # (in a workflow, only its text reaches the next node).
+        created["data"] = data_rows[:_MAX_RETURNED_ROWS]
+        created["row_count"] = len(data_rows)
+    return created
 
 
 async def _async_create_dashboard(
@@ -339,13 +380,12 @@ async def _async_create_dashboard(
     slug: str,
     owner_email: str,
 ) -> dict:
-    import os
-
     from apowerb.bi.dashboards.schema import DashboardCreateRequest
     from apowerb.bi.dashboards.service import DashboardService
     from apowerb.bi.db_stores import DatabaseDashboardStore
 
-    agent_id_str = os.getenv("ROOT_AGENT_ID", "")
+    from apowerb.core.invocation_context import get_root_agent_id
+    agent_id_str = get_root_agent_id()
     agent_id = int(agent_id_str) if agent_id_str else None
 
     async with _get_session() as db:
@@ -370,6 +410,25 @@ async def _async_create_dashboard(
         }
 
 
+async def _resolve_position(svc, dashboard_id: str, row: int, col: int) -> tuple[int, int]:
+    """Traduit une position non precisee en "sous tout le reste".
+
+    ``row < 0`` est la sentinelle : elle dit que l'appelant n'a pas choisi de
+    place. C'est le cas par defaut des outils d'ajout, parce qu'un modele qui
+    choisit sa ligne le fait sans connaitre l'occupation reelle de la grille --
+    il rejoue le gabarit de son instruction et pose son element au milieu de
+    ceux que l'utilisateur avait ranges.
+
+    Un ajout empile part aussi de la colonne 0 : il prend la largeur demandee a
+    gauche, et l'utilisateur le deplace ensuite a la souris s'il le souhaite.
+    Une position explicite (``row >= 0``) est respectee telle quelle.
+    """
+    if row >= 0:
+        return row, col
+    dashboard = await svc.get(dashboard_id)
+    return dashboard.next_free_row(), 0
+
+
 async def _async_add_chart_to_dashboard(
     dashboard_id: str,
     chart_id: str,
@@ -388,6 +447,7 @@ async def _async_add_chart_to_dashboard(
     async with _get_session() as db:
         store = DatabaseDashboardStore(db, owner=owner_email)
         svc = DashboardService(store)
+        row, col = await _resolve_position(svc, dashboard_id, row, col)
         # Resolve chart_id: accept UUID directly or look up by name
         from apowerb.bi.db_stores import DatabaseChartStore
         chart_store = DatabaseChartStore(db, owner=owner_email)
@@ -474,6 +534,7 @@ async def _async_add_kpi_to_dashboard(
     async with _get_session() as db:
         store = DatabaseDashboardStore(db, owner=owner_email)
         svc = DashboardService(store)
+        row, col = await _resolve_position(svc, dashboard_id, row, col)
 
         component_schema = ComponentCreateSchema(
             component_type="key_value",
@@ -746,21 +807,21 @@ async def _async_remove_chart_from_dashboard(
 
 
 def _agent_owner() -> str:
-    """Return the current agent's owner email from environment."""
-    import os
-    return os.getenv("AGENT_OWNER", "")
+    """Return the owner email of the running agent (per-invocation)."""
+    from apowerb.core.invocation_context import get_agent_owner
+    return get_agent_owner()
 
 
 def _agent_org() -> str:
-    """Return the current agent's organization_id from environment."""
-    import os
-    return os.getenv("AGENT_ORGANIZATION_ID", "default")
+    """Return the organization_id of the running agent (per-invocation)."""
+    from apowerb.core.invocation_context import get_agent_organization_id
+    return get_agent_organization_id()
 
 
 def _agent_project() -> str:
-    """Return the current agent's project_id from environment."""
-    import os
-    return os.getenv("AGENT_PROJECT_ID", "thaink2")
+    """Return the project_id of the running agent (per-invocation)."""
+    from apowerb.core.invocation_context import get_agent_project_id
+    return get_agent_project_id()
 
 
 # ---------------------------------------------------------------------------
@@ -779,14 +840,14 @@ def _chat_dashboard_identity(session_id: str | None = None) -> tuple[str, str]:
     Charts a user sends to the dashboard are collected into a board scoped to
     THAT conversation, so charts from different chats no longer pile into one
     shared board. ``session_id`` is passed explicitly by HTTP callers (the
-    "send to dashboard" button); agent runs fall back to the per-request
-    ``AGENT_CHAT_SESSION_ID`` env. Falls back to the legacy shared dashboard
-    when no session is known. Dashboard mini-chats (session ``dashboard-chat-*``)
-    embed into their linked dashboard via AGENT_DASHBOARD_ID, so they keep the
-    legacy slug here.
+    "send to dashboard" button); agent runs fall back to the chat session of
+    the invocation (``invocation_context.get_chat_session_id``). Falls back to
+    the legacy shared dashboard when no session is known. Dashboard mini-chats
+    (session ``dashboard-chat-*``) embed into their linked dashboard, so they
+    keep the legacy slug here.
     """
-    import os
-    sid = (session_id or os.getenv("AGENT_CHAT_SESSION_ID", "")).strip()
+    from apowerb.core.invocation_context import get_chat_session_id
+    sid = (session_id or get_chat_session_id()).strip()
     if not sid or sid.startswith("dashboard-chat-"):
         return _CHAT_DASHBOARD_SLUG, _CHAT_DASHBOARD_TITLE
     suffix = re.sub(r"[^a-z0-9]+", "-", sid.lower()).strip("-")[:80] or "default"
@@ -990,6 +1051,7 @@ def tool_create_chart(
     connection_config_id: str = "",
     config: str = "",
     folder_name: str = "",
+    dataset_id: str = "",
 ) -> dict:
     """Creates a new chart definition for use in dashboards.
 
@@ -998,10 +1060,21 @@ def tool_create_chart(
     using tool_add_chart_to_dashboard.
 
     Supported chart_type values: "bar", "line", "pie", "donut", "scatter",
-    "area", "stat", "table", "histogram".
+    "area", "stat", "table", "histogram", "forecast". For "forecast", use
+    tool_create_forecast_chart instead — it builds the CSV source and
+    forecast config this tool does not set up on its own.
 
     The optional config parameter accepts a JSON string for KPI-specific
     settings (e.g. {"kpi_column": "revenue", "kpi_aggregation": "sum"}).
+
+    On an imported dataset (dataset_id from tool_list_datasets), pass
+    dataset_id and write query as one SELECT over the table named
+    `dataset` — never the file name. Date columns are real dates. Monthly
+    revenue, for example:
+        SELECT strftime(date_trunc('month', order_date), '%Y-%m') AS month,
+               SUM(order_amount) AS revenue
+        FROM dataset GROUP BY 1 ORDER BY 1
+    The result rows are returned in `data` so you can quote the figures.
 
     Args:
         name:                 Unique machine name for the chart (e.g. "monthly_revenue_bar").
@@ -1018,9 +1091,11 @@ def tool_create_chart(
         connection_config_id: ID of the database connection config to use.
         config:               JSON string with additional chart configuration.
         folder_name:          Agent folder name (injected automatically).
+        dataset_id:           Imported dataset to query (query then reads FROM dataset).
 
     Returns:
-        dict with success status, chart_id, name, title, and chart_type.
+        dict with success status, chart_id, name, title, and chart_type;
+        with dataset_id, also data (up to 100 result rows) and row_count.
     """
     try:
         return _run_async(_async_create_chart(
@@ -1030,11 +1105,502 @@ def tool_create_chart(
             description=description, refresh_interval=refresh_interval,
             time_field=time_field, group_by=group_by, aggregation=aggregation,
             connection_config_id=connection_config_id, config=config,
-            owner_email=_agent_owner(),
+            owner_email=_agent_owner(), dataset_id=dataset_id,
         ))
     except Exception as e:
         logger.exception("[BI] tool_create_chart failed")
         return {"success": False, "error": str(e)}
+
+
+async def _async_save_forecast_chart(
+    source_schema,
+    source_label: str,
+    target_var: str,
+    title: str,
+    config: dict,
+    organization_id: str,
+    project_id: str,
+    owner_email: str,
+):
+    from apowerb.bi.charts.core import ChartOrigin, ChartType
+    from apowerb.bi.charts.schemas import ChartCreateRequest
+    from apowerb.bi.charts.service import ChartConflictError, ChartService
+    from apowerb.bi.db_stores import DatabaseChartStore
+
+    async def _create_with_name(chart_name: str):
+        async with _get_session() as db:
+            store = DatabaseChartStore(db, owner=owner_email)
+            svc = ChartService(store, db)
+            req = ChartCreateRequest(
+                name=chart_name, title=title, chart_type=ChartType.FORECAST,
+                source=source_schema, organization_id=organization_id,
+                project_id=project_id, config=config,
+            )
+            return await svc.create(req, created_by=owner_email, origin=ChartOrigin.CHAT)
+
+    machine_name = f"forecast-{source_label}-{target_var}"
+    try:
+        return await _create_with_name(machine_name)
+    except ChartConflictError:
+        import uuid
+        return await _create_with_name(f"{machine_name}-{uuid.uuid4().hex[:6]}")
+
+
+def tool_create_forecast_chart(
+    date_var: str,
+    target_var: str,
+    horizon: int,
+    title: str,
+    dataset_id: str = "",
+    sql: str = "",
+    group_var: str = "",
+    frequency: str = "",
+    folder_name: str = "",
+    file_id: str = "",
+    sheet: str = "",
+    correct_outliers: bool = False,
+) -> dict:
+    """Creates a forecast widget chart and computes its forecast summary,
+    from exactly one source: an imported dataset (dataset_id), a SELECT
+    query on this agent's database connection (sql), or a file the user
+    attached to the chat (file_id).
+
+    Use tool_describe_dataset (dataset) or tool_describe_sql (query) first to
+    pick real date_var/target_var/group_var column names. Call
+    embed_chart(chart_id, title) afterwards to show the widget in the
+    conversation — do not repeat the forecast numbers yourself beyond
+    commenting the summary.
+
+    Args:
+        date_var:    Name of the date column.
+        target_var:  Name of the column to forecast.
+        horizon:     Number of future periods to forecast (1-366).
+        title:       Human-readable title displayed on the chart.
+        dataset_id:  The dataset_id (UUID) returned by tool_list_datasets.
+        sql:         A single SELECT query on the agent's database (write it
+                     with tool_text_to_sql; a query starting with WITH is
+                     refused). The chart re-runs it when displayed.
+        group_var:   Optional column to forecast independently per group.
+        frequency:   Optional series frequency (day, week, month, quarter, year).
+        folder_name: Agent folder name (injected automatically).
+        file_id:     Name of a file attached to the chat, exactly as shown in
+                     the `[Uploaded files: ...]` line of the user's message
+                     (csv, tsv, txt, xlsx, xlsm, xls, ods, json, parquet). No
+                     need to import it first: it is stored as a dataset of the
+                     agent's owner so the chart can re-forecast when displayed.
+                     Never copy its rows anywhere.
+        sheet:       Sheet name for a spreadsheet file_id (first sheet if omitted).
+        correct_outliers: R engine only. Detect and correct outliers before
+                     training; the widget forecasts the same way when displayed.
+                     Default: False.
+
+    Returns:
+        dict with success status; on success, chart_id, title, and summary
+        (the same compact forecast summary tool_thaink2_forecast returns).
+        On failure (no or two sources, unknown owner/dataset, no database
+        connection, query error, unknown column, too many rows, or the
+        forecast service failing), no chart is created.
+    """
+    owner_email = _agent_owner()
+    if not owner_email:
+        return {"success": False, "error": "No owner context."}
+    try:
+        loaded = _load_forecast_rows(
+            owner_email, dataset_id, sql, file_id, sheet, date_var, target_var, group_var,
+        )
+        if not loaded["success"]:
+            return loaded
+
+        preprocessing = {"outliers": True} if correct_outliers else None
+        # Hors de _run_async (plafonné à 30 s alors que Chronos peut prendre
+        # une minute) et AVANT l'enregistrement : un graphique n'est créé que
+        # si sa prévision a réussi.
+        forecast_summary = api_call._execute_forecast(
+            date_var=date_var, target_var=target_var, horizon=horizon,
+            data_rows=loaded["rows"], group_var=group_var or None,
+            frequency=frequency or None, models=["auto"],
+            preprocessing=preprocessing,
+        )
+        if forecast_summary.get("status") != "success":
+            return {"success": False, "error": _forecast_error(forecast_summary)}
+
+        chart = _save_forecast_widget(
+            owner_email, loaded, dataset_id, sql, file_id, sheet, title,
+            date_var, target_var, group_var, horizon, frequency, preprocessing,
+        )
+        if isinstance(chart, dict):
+            return chart
+        return {
+            "success": True,
+            "chart_id": chart.id,
+            "title": chart.title,
+            "summary": forecast_summary,
+        }
+    except Exception as e:
+        logger.exception("[BI] tool_create_forecast_chart failed")
+        return {"success": False, "error": str(e)}
+
+
+def _forecast_error(response: dict) -> str:
+    return response.get("message") or str(response.get("errors"))
+
+
+def _load_forecast_rows(
+    owner_email: str, dataset_id: str, sql: str, file_id: str, sheet: str,
+    date_var: str, target_var: str, group_var: str,
+) -> dict:
+    """Rows of exactly one forecast source, with the columns checked."""
+    if sum(1 for s in (dataset_id, sql, file_id) if s) != 1:
+        return {"success": False, "error": "Fournir exactement une source : dataset_id, sql ou file_id."}
+    if sql:
+        loaded = _run_async(_load_agent_sql_rows(sql, owner_email, MAX_DATA_ROWS))
+    elif file_id:
+        loaded = _load_uploaded_file_rows(file_id, owner_email, MAX_DATA_ROWS, sheet or None)
+    else:
+        loaded = _run_async(_load_owned_dataset_rows(dataset_id, owner_email, MAX_DATA_ROWS))
+    if not loaded["success"]:
+        return {"success": False, "error": loaded["error"]}
+    if loaded["truncated"]:
+        what = "Le résultat de la requête" if sql else "Le jeu de données"
+        return {"success": False, "error": api_call._too_large_message(what)}
+    column_error = validate_forecast_columns(loaded["columns"], date_var, target_var, group_var)
+    if column_error:
+        return {"success": False, "error": column_error}
+    return loaded
+
+
+def _save_forecast_widget(
+    owner_email: str, loaded: dict, dataset_id: str, sql: str, file_id: str, sheet: str,
+    title: str, date_var: str, target_var: str, group_var: str, horizon: int,
+    frequency: str, preprocessing: dict | None,
+):
+    """Persist the forecast widget once its forecast succeeded; returns the
+    chart, or an error dict."""
+    from apowerb.bi.charts.core import SourceType
+    from apowerb.bi.charts.schemas import DataSourceSchema
+
+    if sql:
+        # Same connection the rows came from: the chart re-runs the query
+        # with its owner's config when displayed.
+        source = DataSourceSchema(
+            source_type=SourceType.DATABASE, query=sql,
+            connection_config_id=loaded["connection_config_id"], limit=MAX_DATA_ROWS,
+        )
+        label = "sql"
+    else:
+        if file_id:
+            # Après la prévision : un échec ne laisse ni graphique ni jeu orphelin.
+            stored = _run_async(_materialize_uploaded_file_dataset(
+                file_id, owner_email, _agent_org(), _agent_project(), sheet or None,
+            ))
+            if not stored["success"]:
+                return {"success": False, "error": stored["error"]}
+            dataset_id = stored["dataset_id"]
+        source = DataSourceSchema(
+            source_type=SourceType.CSV, query=f"csv://{dataset_id}", limit=MAX_DATA_ROWS,
+        )
+        label = dataset_id
+    config = {
+        "date_var": date_var,
+        "target_var": target_var,
+        "group_var": group_var,
+        "horizon": horizon,
+        "frequency": frequency,
+        "models": ["auto"],
+        "confidence_levels": [0.8, 0.95],
+    }
+    if preprocessing:
+        config["preprocessing"] = preprocessing
+    return _run_async(_async_save_forecast_chart(
+        source_schema=source, source_label=label, target_var=target_var,
+        title=title, config=config,
+        organization_id=_agent_org(), project_id=_agent_project(),
+        owner_email=owner_email,
+    ))
+
+
+# ---------------------------------------------------------------------------
+# Forecast dashboard: one forecast, explained by several charts.
+# ---------------------------------------------------------------------------
+
+
+def tool_create_forecast_dashboard(
+    date_var: str,
+    target_var: str,
+    horizon: int,
+    title: str,
+    dataset_id: str = "",
+    sql: str = "",
+    group_var: str = "",
+    frequency: str = "",
+    folder_name: str = "",
+    file_id: str = "",
+    sheet: str = "",
+    correct_outliers: bool = False,
+) -> dict:
+    """Forecasts a series ONCE and builds a whole dashboard that explains it:
+    4 KPI tiles (total forecast, change vs the same period last year,
+    reliable series, peak period), the forecast widget with its 80/95 %
+    bands, then forecast vs last year per series, share of each series,
+    forecast volume per period, uncertainty per series and a detail table.
+
+    Same sources as tool_create_forecast_chart — exactly one of dataset_id,
+    sql (a single SELECT on this agent's database connection) or file_id (a
+    file attached to the chat). Check the columns first with
+    tool_describe_dataset / tool_describe_sql / read_uploaded_file. Use it
+    when the user asks for a forecast dashboard, a full analysis or several
+    charts; use tool_create_forecast_chart for a single chart.
+
+    Args:
+        date_var:    Name of the date column.
+        target_var:  Name of the column to forecast.
+        horizon:     Number of future periods to forecast (1-366).
+        title:       Dashboard title (made unique if already taken).
+        dataset_id:  The dataset_id (UUID) returned by tool_list_datasets.
+        sql:         A single SELECT query on the agent's database.
+        group_var:   Optional column to forecast independently per group
+                     (product family, site...): the dashboard compares them.
+        frequency:   Optional series frequency (day, week, month, quarter, year).
+        folder_name: Agent folder name (injected automatically).
+        file_id:     Name of a file attached to the chat, exactly as in the
+                     `[Uploaded files: ...]` line. Never copy its rows.
+        sheet:       Sheet name for a spreadsheet file_id.
+        correct_outliers: R engine only. Correct outliers before training.
+
+    Returns:
+        dict with success status; on success dashboard_id, dashboard_title,
+        forecast_chart_id (pass it to embed_chart to show the forecast in the
+        chat), chart_ids, headline (the KPI numbers), series (one row per
+        series: totals, change vs last year, reliability, uncertainty) and
+        summary (the compact forecast summary). Comment headline and series;
+        never invent numbers. On failure nothing is created if the forecast
+        itself failed; a later failure reports the dashboard_id built so far.
+    """
+    from apowerb.bi import forecast_dashboard as fd
+
+    owner_email = _agent_owner()
+    if not owner_email:
+        return {"success": False, "error": "No owner context."}
+    try:
+        loaded = _load_forecast_rows(
+            owner_email, dataset_id, sql, file_id, sheet, date_var, target_var, group_var,
+        )
+        if not loaded["success"]:
+            return loaded
+        preprocessing = {"outliers": True} if correct_outliers else None
+        response = api_call._forecast_raw(
+            date_var=date_var, target_var=target_var, horizon=horizon,
+            data_rows=loaded["rows"], group_var=group_var or None,
+            frequency=frequency or None, models=["auto"],
+            preprocessing=preprocessing,
+        )
+        if response.get("status") != "success":
+            return {"success": False, "error": _forecast_error(response)}
+        table = fd.series_table(response)
+        if not table:
+            return {"success": False, "error": "La prévision n'a renvoyé aucune série exploitable."}
+
+        forecast_chart = _save_forecast_widget(
+            owner_email, loaded, dataset_id, sql, file_id, sheet, title,
+            date_var, target_var, group_var, horizon, frequency, preprocessing,
+        )
+        if isinstance(forecast_chart, dict):
+            return forecast_chart
+
+        periods = fd.period_table(response, table)
+        headline = fd.headline(table, periods)
+        built = _run_async(_async_build_forecast_dashboard(
+            title=title, target_var=target_var, frequency=response.get("frequency") or frequency,
+            forecast_chart_id=forecast_chart.id, table=table, shares=fd.share_table(table), periods=periods,
+            headline=headline, owner_email=owner_email,
+            organization_id=_agent_org(), project_id=_agent_project(),
+        ))
+        if not built["success"]:
+            return {**built, "forecast_chart_id": forecast_chart.id}
+        return {
+            **built,
+            "forecast_chart_id": forecast_chart.id,
+            "headline": headline,
+            "series": table[:20],
+            "summary": api_call._compact_response(response),
+        }
+    except Exception as e:
+        logger.exception("[BI] tool_create_forecast_dashboard failed")
+        return {"success": False, "error": str(e)}
+
+
+async def _async_store_rows_dataset(
+    rows: list[dict], name: str, owner_email: str, organization_id: str, project_id: str,
+    origin: str = "forecast_dashboard",
+) -> str:
+    """Store computed rows as a CSV dataset of ``owner_email``; returns its id."""
+    import uuid
+
+    from apowerb.bi.data.tabular_import import store_tabular_as_csv
+    from apowerb.bi.db_stores import DatabaseDataStore
+    from apowerb.helpers.tabular_loader import TabularData
+
+    dataset_id = str(uuid.uuid4())
+    data = TabularData(columns=list(rows[0].keys()), rows=rows, format="csv")
+    async with _get_session() as db:
+        store = DatabaseDataStore(db, owner=owner_email)
+        await store_tabular_as_csv(
+            store, organization_id=organization_id, project_id=project_id,
+            file_id=dataset_id, name=f"{name} #{dataset_id[:8]}", data=data,
+            uploaded_by=owner_email, extra_metadata={"source": origin},
+        )
+    return dataset_id
+
+
+async def _async_save_dataset_chart(
+    chart_type: str, dataset_id: str, title: str, description: str, config: dict,
+    owner_email: str, organization_id: str, project_id: str,
+):
+    import uuid
+
+    from apowerb.bi.charts.core import ChartOrigin, ChartType, SourceType
+    from apowerb.bi.charts.schemas import ChartCreateRequest, DataSourceSchema
+    from apowerb.bi.charts.service import ChartService
+    from apowerb.bi.db_stores import DatabaseChartStore
+
+    async with _get_session() as db:
+        store = DatabaseChartStore(db, owner=owner_email)
+        svc = ChartService(store, db)
+        req = ChartCreateRequest(
+            name=f"forecast-dashboard-{chart_type}-{uuid.uuid4().hex[:8]}",
+            title=title, chart_type=ChartType(chart_type), description=description,
+            source=DataSourceSchema(
+                source_type=SourceType.CSV, query=f"csv://{dataset_id}", limit=MAX_DATA_ROWS,
+            ),
+            organization_id=organization_id, project_id=project_id, config=config,
+        )
+        return await svc.create(req, created_by=owner_email, origin=ChartOrigin.CHAT)
+
+
+async def _async_create_unique_dashboard(title: str, owner_email: str) -> dict:
+    """Create the dashboard, suffixing the title when it is already taken."""
+    from datetime import datetime
+
+    try:
+        return await _async_create_dashboard(title=title, description="", slug="", owner_email=owner_email)
+    except Exception as e:
+        msg = str(e).lower()
+        if not any(s in msg for s in ("unique", "duplicate key", "already exists")):
+            raise
+    stamped = f"{title} ({datetime.now().strftime('%d/%m/%Y %H:%M:%S')})"
+    return await _async_create_dashboard(title=stamped, description="", slug="", owner_email=owner_email)
+
+
+def _check(result: dict) -> dict:
+    """The dashboard helpers report failures as ``success: False``."""
+    if not result.get("success"):
+        raise RuntimeError(result.get("error") or "échec sans message")
+    return result
+
+
+def _format_number(value: float) -> str:
+    return f"{value:,.0f}".replace(",", " ") if abs(value) >= 100 else f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+async def _async_build_forecast_dashboard(
+    title: str, target_var: str, frequency: str | None, forecast_chart_id: str, table: list[dict],
+    shares: list[dict], periods: list[dict], headline: dict, owner_email: str,
+    organization_id: str, project_id: str,
+) -> dict:
+    """Dashboard around an already saved forecast widget: KPI tiles, then
+    charts on small datasets computed from the same forecast."""
+    from datetime import datetime
+
+    from apowerb.bi.forecast_dashboard import displayed_series, format_period
+
+    snapshot = f"Instantané de la prévision du {datetime.now().strftime('%d/%m/%Y %H:%M')}."
+    dashboard_id = None
+    chart_ids: list[str] = []
+    try:
+        dashboard = await _async_create_unique_dashboard(title, owner_email)
+        dashboard_id = dashboard["dashboard_id"]
+        multi = len(table) > 1
+        change = headline["change_pct"]
+        kpis = [
+            dict(label="Total prévu sur l'horizon", value=_format_number(headline["total"]),
+                 description=f"Somme des valeurs prévues de « {target_var} », toutes séries."),
+            dict(label="Écart vs même période N-1",
+                 value=f"{change:+.1f}" if change is not None else "n/d",
+                 unit="%" if change is not None else "",
+                 description="Prévision comparée aux mêmes semaines ou mois de l'an dernier."
+                 if change is not None else "Historique trop court pour comparer à l'an dernier.",
+                 trend_value=change or 0.0,
+                 trend_direction="up" if (change or 0) > 0 else "down" if (change or 0) < 0 else "neutral"),
+            dict(label="Séries fiables", value=f"{headline['reliable']} / {headline['series']}",
+                 description="Séries dont le modèle est jugé fiable au test sur le passé."),
+            dict(label="Pic prévu",
+                 value=format_period(headline["peak_period"], frequency) if headline["peak_period"] else "n/d",
+                 description=f"Période la plus chargée : {_format_number(headline['peak_value'])}."
+                 if headline["peak_value"] is not None else ""),
+        ]
+        for i, kpi in enumerate(kpis):
+            _check(await _async_add_kpi_to_dashboard(
+                dashboard_id=dashboard_id, unit=kpi.pop("unit", ""),
+                trend_value=kpi.pop("trend_value", 0.0),
+                trend_direction=kpi.pop("trend_direction", "neutral"), trend_sentiment="neutral",
+                row=0, col=i * 3, width=3, height=2, owner_email=owner_email, **kpi,
+            ))
+        _check(await _async_add_chart_to_dashboard(
+            dashboard_id=dashboard_id, chart_id=forecast_chart_id, row=2, col=0,
+            width=12, height=6, title_override="", owner_email=owner_email,
+        ))
+
+        async def add(rows, chart_type, chart_title, config, row, col, width):
+            dataset_id = await _async_store_rows_dataset(
+                rows, f"{title} - {chart_title}", owner_email, organization_id, project_id,
+            )
+            chart = await _async_save_dataset_chart(
+                chart_type, dataset_id, chart_title, snapshot, config,
+                owner_email, organization_id, project_id,
+            )
+            chart_ids.append(chart.id)
+            _check(await _async_add_chart_to_dashboard(
+                dashboard_id=dashboard_id, chart_id=chart.id, row=row, col=col,
+                width=width, height=5, title_override="", owner_email=owner_email,
+            ))
+
+        has_last_year = any(r["meme_periode_n1"] for r in table)
+        comparison = (
+            ["prevu_total", "meme_periode_n1"] if has_last_year else ["prevu_total"]
+        )
+        await add(
+            [{k: r[k] for k in ("serie", *comparison)} for r in table],
+            "bar", "Prévu vs même période N-1" if has_last_year else "Prévu par série",
+            {"labelColumn": "serie", "valueColumns": comparison}, 8, 0, 6 if multi else 12,
+        )
+        if multi:
+            await add(shares, "donut", "Part de chaque série dans la prévision",
+                      {"labelColumn": "serie", "valueColumns": ["prevu_total"]}, 8, 6, 6)
+        series_columns = [k for k in periods[0] if k != "periode"]
+        await add(periods, "bar", "Volume prévu par période",
+                  {"labelColumn": "periode", "valueColumns": series_columns, "stacked": True}, 13, 0, 12)
+        shown = set(displayed_series(table))
+        uncertainty = [
+            {"serie": r["serie"], "incertitude_80_pct": r["incertitude_80_pct"]}
+            for r in table if r["serie"] in shown and r["incertitude_80_pct"] is not None
+        ]
+        if uncertainty:
+            await add(uncertainty, "bar", "Incertitude par série (largeur de la bande 80 %, en % du prévu)",
+                      {"labelColumn": "serie", "valueColumns": ["incertitude_80_pct"]}, 18, 0, 6)
+        await add(table, "table", "Détail par série", {}, 18, 6 if uncertainty else 0, 6 if uncertainty else 12)
+        _check(await _async_publish_dashboard(dashboard_id=dashboard_id, visibility="private", owner_email=owner_email))
+    except Exception as e:
+        logger.exception("[BI] forecast dashboard build failed")
+        return {
+            "success": False, "dashboard_id": dashboard_id, "chart_ids": chart_ids,
+            "error": f"Tableau de bord incomplet : {e}" if dashboard_id else f"Tableau de bord non créé : {e}",
+        }
+    return {
+        "success": True,
+        "dashboard_id": dashboard_id,
+        "dashboard_title": dashboard["title"],
+        "chart_ids": chart_ids,
+    }
 
 
 def tool_create_dashboard(
@@ -1080,7 +1646,7 @@ def tool_create_dashboard(
 def tool_add_chart_to_dashboard(
     chart_id: str,
     dashboard_id: str = "",
-    row: int = 0,
+    row: int = -1,
     col: int = 0,
     width: int = 6,
     height: int = 4,
@@ -1096,7 +1662,9 @@ def tool_add_chart_to_dashboard(
         chart_id:       ID of the chart to embed (from tool_create_chart).
         dashboard_id:   Target dashboard id. OPTIONAL — in a dashboard's own
                         chat it defaults to that dashboard automatically.
-        row:            Grid row position (0-based, top to bottom).
+        row:            Grid row position (0-based, top to bottom). Leave
+                        unset to stack the component under everything
+                        already on the dashboard -- that is the default.
         col:            Grid column position (0-based, 0-11).
         width:          Column span (1-12, default 6 = half width).
         height:         Row span in grid units (default 4).
@@ -1106,8 +1674,8 @@ def tool_add_chart_to_dashboard(
     Returns:
         dict with success status, dashboard_id, and component_count.
     """
-    import os
-    dashboard_id = (dashboard_id or os.getenv("AGENT_DASHBOARD_ID", "")).strip()
+    from apowerb.core.invocation_context import get_dashboard_id
+    dashboard_id = (dashboard_id or get_dashboard_id()).strip()
     if not dashboard_id:
         return {"success": False, "error": (
             "No dashboard specified. From a dashboard's chat I target it "
@@ -1134,7 +1702,7 @@ def tool_add_kpi_to_dashboard(
     trend_value: float = 0.0,
     trend_direction: str = "neutral",
     trend_sentiment: str = "neutral",
-    row: int = 0,
+    row: int = -1,
     col: int = 0,
     width: int = 4,
     height: int = 2,
@@ -1156,7 +1724,8 @@ def tool_add_kpi_to_dashboard(
         trend_value:     Numeric trend delta or percentage (e.g. 12.5). Set to 0 for no trend.
         trend_direction: Trend arrow direction: "up", "down", or "neutral".
         trend_sentiment: Trend color meaning: "positive" (green), "negative" (red), or "neutral".
-        row:             Grid row position.
+        row:             Grid row position. Leave unset to stack under the
+                         existing components -- that is the default.
         col:             Grid column position.
         width:           Column span (default 4).
         height:          Row span (default 2).
@@ -1165,8 +1734,8 @@ def tool_add_kpi_to_dashboard(
     Returns:
         dict with success status, dashboard_id, and component_count.
     """
-    import os
-    dashboard_id = (dashboard_id or os.getenv("AGENT_DASHBOARD_ID", "")).strip()
+    from apowerb.core.invocation_context import get_dashboard_id
+    dashboard_id = (dashboard_id or get_dashboard_id()).strip()
     if not dashboard_id:
         return {"success": False, "error": (
             "No dashboard specified. From a dashboard's chat I target it "
@@ -1251,7 +1820,17 @@ async def _async_get_dashboard_data(
     The agent uses this to *read* a dashboard it is linked to (or any
     dashboard by id). Each chart contribution contains labels + rows so the
     LLM can summarise, compare, or answer questions about the data.
+
+    A spec v2 dashboard (built from a BI template) keeps its components in
+    ``visual``, which the loop below does not read: it is computed by the spec
+    engine instead, otherwise the agent sees an empty dashboard.
     """
+    from apowerb.tools_store.portfolio.bi_dashboard_tools import _async_spec_dashboard_data
+
+    spec = await _async_spec_dashboard_data(dashboard_id, owner_email)
+    if spec is not None:
+        return spec
+
     from apowerb.bi.dashboards.service import DashboardService
     from apowerb.bi.charts.service import ChartService
     from apowerb.bi.db_stores import DatabaseDashboardStore, DatabaseChartStore
@@ -1326,25 +1905,24 @@ def tool_get_dashboard_data(dashboard_id: str = "", folder_name: str = "") -> di
 
     Args:
         dashboard_id: Dashboard UUID. Leave empty to auto-use the dashboard
-            the current chat session is attached to (set via
-            ``AGENT_DASHBOARD_ID`` by the mini chat).
+            the current chat session is attached to.
         folder_name: Agent folder name (injected automatically).
 
     Returns:
         dict with ``success``, ``dashboard_title`` and ``components``
         (list of chart / kpi entries with their rows).
     """
-    import os
+    from apowerb.core.invocation_context import get_dashboard_id
 
     did = (dashboard_id or "").strip()
     if not did:
-        did = os.getenv("AGENT_DASHBOARD_ID", "").strip()
+        did = get_dashboard_id().strip()
     if not did:
         return {
             "success": False,
             "error": (
-                "No dashboard_id provided and no AGENT_DASHBOARD_ID found "
-                "in the current context. Pass the UUID of the dashboard "
+                "No dashboard_id provided and no dashboard linked to "
+                "this chat. Pass the UUID of the dashboard "
                 "you want to read."
             ),
         }
@@ -1455,8 +2033,8 @@ def tool_remove_chart_from_dashboard(
     Returns:
         dict with success status, dashboard_id, removed count, component_count.
     """
-    import os
-    dashboard_id = (dashboard_id or os.getenv("AGENT_DASHBOARD_ID", "")).strip()
+    from apowerb.core.invocation_context import get_dashboard_id
+    dashboard_id = (dashboard_id or get_dashboard_id()).strip()
     if not dashboard_id:
         return {"success": False, "error": (
             "No dashboard specified. From a dashboard's chat I target it "
@@ -1524,6 +2102,7 @@ def make_bi_tools(
         aggregation: str = "",
         connection_config_id: str = "",
         config: str = "",
+        dataset_id: str = "",
     ) -> dict:
         """Creates a new chart definition for use in dashboards.
 
@@ -1536,6 +2115,15 @@ def make_bi_tools(
 
         The optional config parameter accepts a JSON string for KPI-specific
         settings (e.g. {"kpi_column": "revenue", "kpi_aggregation": "sum"}).
+
+        On an imported dataset (dataset_id from tool_list_datasets), pass
+        dataset_id and write query as one SELECT over the table named
+        `dataset` — never the file name. Date columns are real dates. Monthly
+        revenue, for example:
+            SELECT strftime(date_trunc('month', order_date), '%Y-%m') AS month,
+                   SUM(order_amount) AS revenue
+            FROM dataset GROUP BY 1 ORDER BY 1
+        The result rows are returned in `data` so you can quote the figures.
 
         Args:
             name:                 Unique machine name for the chart.
@@ -1551,9 +2139,11 @@ def make_bi_tools(
             aggregation:          Aggregation function (count, sum, avg, min, max, p50, p95, p99).
             connection_config_id: ID of the database connection config to use.
             config:               JSON string with additional chart configuration.
+            dataset_id:           Imported dataset to query (query then reads FROM dataset).
 
         Returns:
-            dict with success status, chart_id, name, title, and chart_type.
+            dict with success status, chart_id, name, title, and chart_type;
+            with dataset_id, also data (up to 100 result rows) and row_count.
         """
         try:
             return _run_async(_bi_module._async_create_chart(
@@ -1562,7 +2152,7 @@ def make_bi_tools(
                 description=description, refresh_interval=refresh_interval,
                 time_field=time_field, group_by=group_by, aggregation=aggregation,
                 connection_config_id=connection_config_id, config=config,
-                owner_email=owner_email,
+                owner_email=owner_email, dataset_id=dataset_id,
             ))
         except Exception as e:
             logger.exception("[BI] tool_create_chart failed")
@@ -1599,7 +2189,7 @@ def make_bi_tools(
     def tool_add_chart_to_dashboard(
         dashboard_id: str,
         chart_id: str,
-        row: int = 0,
+        row: int = -1,
         col: int = 0,
         width: int = 6,
         height: int = 4,
@@ -1613,7 +2203,10 @@ def make_bi_tools(
         Args:
             dashboard_id:   ID of the target dashboard.
             chart_id:       ID of the chart to embed (from tool_create_chart).
-            row:            Grid row position (0-based, top to bottom).
+            row:            Grid row position (0-based, top to bottom). Leave
+                            unset to stack under the existing components. Leave
+                        unset to stack the component under everything
+                        already on the dashboard -- that is the default.
             col:            Grid column position (0-based, 0-11).
             width:          Column span (1-12, default 6 = half width).
             height:         Row span in grid units (default 4).
@@ -1641,7 +2234,7 @@ def make_bi_tools(
         trend_value: float = 0.0,
         trend_direction: str = "neutral",
         trend_sentiment: str = "neutral",
-        row: int = 0,
+        row: int = -1,
         col: int = 0,
         width: int = 4,
         height: int = 2,
@@ -1661,7 +2254,9 @@ def make_bi_tools(
             trend_value:     Numeric trend delta or percentage (e.g. 12.5). Set to 0 for no trend.
             trend_direction: Trend arrow direction: "up", "down", or "neutral".
             trend_sentiment: Trend color meaning: "positive" (green), "negative" (red), or "neutral".
-            row:             Grid row position.
+            row:             Grid row position. Leave unset to stack under
+                             the existing components. Leave unset to stack under the
+                         existing components -- that is the default.
             col:             Grid column position.
             width:           Column span (default 4).
             height:          Row span (default 2).
@@ -1764,60 +2359,6 @@ def make_bi_tools(
     # Dashboard data reading tools
     # -----------------------------------------------------------------------
 
-    async def _async_get_dashboard_data(dashboard_id: str, owner_email: str) -> dict:
-        """Fetch all chart data from a dashboard."""
-        from apowerb.bi.dashboards.service import DashboardService
-        from apowerb.bi.dashboards.db_stores import DatabaseDashboardStore
-        from apowerb.bi.data.service import ChartDataService
-        from apowerb.bi.data.schema import DataRequest
-        from apowerb.bi.charts.db_stores import DatabaseChartStore
-
-        async with _get_session() as session:
-            dash_store = DatabaseDashboardStore(session)
-            chart_store = DatabaseChartStore(session)
-            dash_svc = DashboardService(dash_store, chart_store)
-            data_svc = ChartDataService(chart_store)
-
-            dashboard = await dash_svc.get(dashboard_id)
-            charts_data = []
-
-            for comp in dashboard.components:
-                if comp.chart and comp.chart.chart_id:
-                    try:
-                        req = DataRequest(page=1, page_size=200)
-                        result = await data_svc.fetch(
-                            comp.chart.chart_id, req, user_id=owner_email
-                        )
-                        charts_data.append({
-                            "chart_id": result.chart_id,
-                            "title": result.title,
-                            "chart_type": result.chart_type,
-                            "labels": result.labels,
-                            "rows": result.rows[:200],
-                            "total_rows": result.pagination.total,
-                        })
-                    except Exception as e:
-                        charts_data.append({
-                            "chart_id": comp.chart.chart_id,
-                            "title": comp.chart.title_override or comp.chart.chart_id,
-                            "error": str(e),
-                        })
-
-                elif comp.key_value:
-                    charts_data.append({
-                        "type": "kpi",
-                        "label": comp.key_value.label,
-                        "value": comp.key_value.value,
-                        "unit": comp.key_value.unit,
-                        "trend": comp.key_value.trend.model_dump() if comp.key_value.trend else None,
-                    })
-
-            return {
-                "dashboard_id": dashboard_id,
-                "dashboard_title": dashboard.title,
-                "charts": charts_data,
-            }
-
     def tool_get_dashboard_data(dashboard_id: str = "") -> dict:
         """Reads all chart data and KPIs from a dashboard.
 
@@ -1831,18 +2372,18 @@ def make_bi_tools(
                           dashboard linked to the current agent.
 
         Returns:
-            dict with dashboard_title and a list of charts, each containing
-            title, chart_type, labels, rows, and total_rows.
+            dict with success, dashboard_title and components (list of chart
+            entries with title, chart_type, labels, rows and total_rows, and
+            kpi entries with label, value and unit).
         """
-        import os
-        owner = _agent_owner()
+        from apowerb.core.invocation_context import get_dashboard_id
         if not dashboard_id:
-            dashboard_id = os.getenv("AGENT_DASHBOARD_ID", "")
+            dashboard_id = get_dashboard_id()
         if not dashboard_id:
             return {"success": False, "error": "No dashboard_id provided and no linked dashboard found."}
         try:
             return _run_async(_bi_module._async_get_dashboard_data(
-                dashboard_id=dashboard_id, owner_email=owner,
+                dashboard_id=dashboard_id, owner_email=owner_email,
             ))
         except Exception as e:
             logger.exception("[BI] tool_get_dashboard_data failed")

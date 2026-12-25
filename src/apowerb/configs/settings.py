@@ -1,9 +1,10 @@
 import os
 import re
+from typing import Literal
 
 from apowerb.configs.th2logger import setup_logging
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 
@@ -204,7 +205,7 @@ def _warn_duplicate_env_keys(env_path: str = _ENV_FILE) -> None:
                 if not line or line.startswith("#"):
                     continue
                 if line.startswith("export "):
-                    line = line[len("export "):].lstrip()
+                    line = line[len("export ") :].lstrip()
                 if "=" not in line:
                     continue
                 key = line.split("=", 1)[0].strip()
@@ -283,7 +284,7 @@ def _warn_env_keys_dropped_by_the_parser(env_path: str = _ENV_FILE) -> None:
                 if not line or line.startswith("#"):
                     continue
                 if line.startswith("export "):
-                    line = line[len("export "):].lstrip()
+                    line = line[len("export ") :].lstrip()
                 if "=" not in line:
                     continue
                 key, _, value = line.partition("=")
@@ -363,8 +364,8 @@ class Settings(BaseSettings):
     db_agent_store_table_name: str = "th2agents_store"
     # sqlalchemy config
     echo_sql: bool = False
-    #s3 ovh configuration
-    storage_mode : str = "S3"
+    # s3 ovh configuration
+    storage_mode: str = "S3"
     s3_region: str = ""
     s3_access_key: str = ""
     s3_access_key_secret: str = ""
@@ -388,6 +389,11 @@ class Settings(BaseSettings):
     # Scheduler feature flag — set SCHEDULER_ENABLED=false to disable Mage scheduler integration
     scheduler_enabled: bool = True
 
+    # Operator-declared shared provider quota groups for webhook agent ids.
+    # Unknown scope keeps the conservative global cooldown. Never use API
+    # keys here; all agents sharing ANY upstream quota must share a group.
+    backlog_quota_groups: dict[int, str] = Field(default_factory=dict)
+
     # ── Modèle « thaink2 par défaut » ───────────────────────────────
     # Credentials mutualisées servant les agents dont agent_model vaut
     # `thaink2/default` : l'utilisateur n'a ni clé ni modèle à saisir, et
@@ -407,6 +413,24 @@ class Settings(BaseSettings):
     # never capped. 0 (or negative) = unlimited, which serves as a
     # kill-switch without redeploying if the guard blocks incorrectly.
     default_llm_monthly_token_quota: int = 1_000_000
+
+    # Plafond que le noyau applique LUI-MEME, sur la seule consommation du
+    # modele mutualise (`llm_usage.billed_to_thaink2`) : une cle API
+    # personnelle est payee par son proprietaire, la plafonner serait une
+    # faute. Jusqu'au 09/09/2026 l'OSS comptait cette consommation sans
+    # jamais la borner -- `apply_run_guards` sortait faute de garde
+    # enregistree -- et `/api/config` annonce le modele mutualise a un
+    # visiteur anonyme.
+    #
+    # La fenetre est GLISSANTE, pas calendaire : une remise a zero a minuit
+    # laisserait prendre un plein a 23h59 et un autre a 00h01.
+    # 0 desactive le plafond correspondant.
+    default_llm_user_token_cap: int = 1_000_000
+    # Un plafond par compte ne vaut que si le nombre de comptes est borne.
+    # Celui-ci borne le deploiement quoi qu'il arrive, y compris les runs
+    # sans identite resolvable.
+    default_llm_global_token_cap: int = 20_000_000
+    default_llm_cap_window_hours: int = 24
     # What one purchased credit is worth in tokens on the shared model.
     # 100,000 tokens per credit puts the Starter package (10 credits, $10)
     # at the equivalent of one month of the default quota. Commercial
@@ -415,6 +439,29 @@ class Settings(BaseSettings):
     # Override per plan, as JSON — e.g.
     # DEFAULT_LLM_PLAN_QUOTAS={"free": 1000000, "pro": 50000000}
     default_llm_plan_quotas: dict[str, int] = {}
+
+    # ── Nœud suivant proposé par un modèle (Workflow Studio, roadmap#85) ──
+    # Éteint par défaut : chaque appel consomme le modèle mutualisé, sous le
+    # même plafond que les runs. WORKFLOW_SUGGEST_MODEL permet un modèle plus
+    # rapide et moins cher, servi par la MÊME clé/endpoint que
+    # DEFAULT_LLM_MODEL ; vide, c'est DEFAULT_LLM_MODEL. Le délai est court
+    # parce que l'éditeur attend la réponse : au-delà, il garde ses règles.
+    workflow_suggest_enabled: bool = False
+    workflow_suggest_model: str = ""
+    workflow_suggest_timeout_s: float = 4.0
+
+    # Days a workflow run's stored trace is kept (RUN_TRACE_RETENTION_DAYS).
+    # Kept as text on purpose: `core.run_main.trace_retention_days` parses it
+    # and falls back to 30 days with a warning, rather than a bad value
+    # refusing to boot the whole app.
+    run_trace_retention_days: str | None = None
+
+    # ── Contexte d'une prévision dit en français (th2forecast : events/scenarios) ──
+    # Éteint par défaut : le modèle mutualisé traduit le texte en événements
+    # datés, sous le même plafond que les runs. Le délai est plus long que pour
+    # l'éditeur : le modèle peut énumérer des centaines de dates.
+    forecast_interpret_enabled: bool = False
+    forecast_interpret_timeout_s: float = 30.0
 
     # Registration feature flag — set AUTH_REGISTER_ENABLED=false to keep
     # the login endpoint open while disabling user self-registration. One
@@ -427,6 +474,30 @@ class Settings(BaseSettings):
     # OAuth flows (Google/Microsoft/etc.) are unaffected.
     auth_basic_enabled: bool = True
 
+    # ── Python Script tool (self-hosted only, issue #151) ───────────
+    # Arbitrary Python execution for self-hosted single-tenant installs.
+    # OFF by default — the flag being false IS the cloud/multi-tenant guard:
+    # a managed deployment never sets it. When off, the tool is hidden from
+    # the store and the catalogue and refuses with FEATURE_DISABLED if called.
+    # Real isolation still requires a locked-down worker image/namespace; the
+    # in-process confinement only limits blast radius. See python_script.py.
+    enable_python_script_tool: bool = False
+    # Hard ceiling (seconds) on a single call's `timeout` argument.
+    python_script_max_timeout: int = 60
+    # RLIMIT_AS cap for the child interpreter (MiB).
+    python_script_memory_mb: int = 512
+    # RLIMIT_FSIZE cap — largest file the script may write (MiB).
+    python_script_fsize_mb: int = 50
+    # RLIMIT_NPROC cap — guards against fork bombs.
+    python_script_max_processes: int = 64
+    # uid the child drops to IF the host process runs as root. 65534 = nobody.
+    python_script_run_uid: int = 65534
+    # Max captured stdout/stderr kept per stream (KiB). Bounds host memory: the
+    # child writes to files capped by RLIMIT_FSIZE, the parent reads up to this.
+    python_script_max_output_kb: int = 1024
+    # Best-effort in-child network guard (NOT a boundary — see python_script.py).
+    python_script_allow_network: bool = False
+
     # ── Agent evaluation (POC) ──────────────────────────────────────
     # Set EVALUATION_ENABLED=true to allow the evaluation brick's routes
     # to run. Off by default: this is offline scaffolding (a library plus a
@@ -436,7 +507,7 @@ class Settings(BaseSettings):
     # core owns the configuration surface and the brick reads it.
     evaluation_enabled: bool = False
     # Judge model for the LLM-judge evaluator (litellm model string, e.g.
-    # "gemini/gemini-2.5-flash"). Must differ from the model being judged —
+    # "gemini/gemini-3.5-flash-lite"). Must differ from the model being judged —
     # `evaluate_task_completion` refuses to run otherwise (self-preference
     # bias). No default: an unconfigured judge must fail loudly, not silently
     # score everything with whatever happens to be `default_llm_model`.
@@ -503,6 +574,45 @@ class Settings(BaseSettings):
     # Must equal the `API_KEY` of the th2etl instance being addressed.
     th2etl_api_key: str | None = None
 
+    # ── th2forecast (forecast-tool contract, 24/09/2026) ────────────────
+    # Base URL of the th2forecast service (lot A). Empty means "not
+    # configured" -- POST /api/v1/forecast then answers 503 rather than
+    # trying to reach an empty string. Never surfaced to an LLM tool
+    # argument: only this server-side setting and the token below carry it.
+    th2forecast_url: str = ""
+    # Bearer token th2forecast expects on every route but /health, when the
+    # th2forecast deployment has TH2FORECAST_API_TOKEN set. Optional: some
+    # deployments run without auth.
+    th2forecast_api_token: str | None = None
+    # Global deadline (seconds) for a forecast job: submit + poll until
+    # success/failure or this elapses. th2forecast forecasts can run long
+    # (many series x many models), hence the generous default.
+    th2forecast_timeout_s: float = 300
+    # Which engine TH2FORECAST_URL points to: "r" (apowerb/th2forecast, the
+    # default since 02/10/2026) or "python" (apowerb/th2forecast-py). They share
+    # the v1 contract, but only the Python engine implements events, event-based
+    # scenarios, hierarchy, reconciliation, feedback and the croston/tsb/imapa
+    # models -- and the R engine IGNORES those fields instead of rejecting them.
+    # Only the R engine implements `preprocessing` and the linear/mars/
+    # random_forest/xgboost/ensemble models. The client refuses up front what
+    # the configured engine cannot run.
+    th2forecast_engine: Literal["r", "python"] = "r"
+
+    # ── Jev (TypeSafe decision model, 24/09/2026) ───────────────────────
+    # Key for the Jev decision tools (tool_jev_classify / decide / score).
+    # Empty means "not configured": the tools answer with an explicit error
+    # instead of calling out. Server-side only, never an LLM tool argument.
+    jev_api_key: str | None = None
+    # "openrouter" (POST /api/alpha/decisions) or "typesafe" (/v1/systemone):
+    # same body, the key must belong to the chosen provider.
+    jev_transport: str = "openrouter"
+    # Empty: the transport's pinned default (typesafe/jev-1.13, jev-1.13.0).
+    jev_model: str = ""
+    # Per-decision HTTP timeout, in seconds.
+    jev_timeout_s: float = 30
+    # Items per tool call; each item is one Jev decision.
+    jev_max_items: int = 200
+
     # Authentication settings
     frontend_urls: str = "http://localhost:3000"  # Allowed origins for CORS
     # B8 — Explicit CORS whitelist (comma-separated). When set, supersedes
@@ -551,6 +661,27 @@ class Settings(BaseSettings):
     linkedin_client_id: str = "tbd"
     linkedin_client_secret: str = "tbd"
 
+    # ── Signalement de bug ────────────────────────────────────────────
+    # Sortie GitHub des signalements. Non configurée par défaut : un
+    # déploiement traite ses tickets dans son écran de triage, et rien ne
+    # quitte la base tant que personne ne l'a décidé.
+    #
+    # ⚠️ Le dépôt DOIT être privé. Un corps d'issue produit par cette
+    # fonctionnalité porte des logs serveur, des messages d'erreur du
+    # navigateur et l'adresse de celui qui a signalé ; le garde de
+    # `bug_reports/sinks/github.py` lit la visibilité réelle du dépôt
+    # avant chaque écriture et refuse un dépôt public.
+    bug_report_github_repo: str = ""
+    bug_report_github_token: str = ""
+    # Numéro du tableau de projet où ranger les tickets, s'il y en a un.
+    # Un Project v2 automatise le statut d'une carte, pas son entrée : sans
+    # ce numéro, un ticket créé ici reste hors du tableau.
+    bug_report_github_project: str = ""
+    # Échappatoire pour un déploiement de démonstration sans donnée
+    # client. Jamais en production : elle désarme le seul garde qui
+    # empêche une capture d'écran d'utilisateur d'être indexée.
+    bug_report_github_allow_public: bool = False
+
     # Stripe (NEW)
     stripe_secret_key: str = ""
     stripe_publishable_key: str = ""
@@ -572,11 +703,15 @@ class Settings(BaseSettings):
     # Google Integration OAuth (single app, scopes vary per service)
     google_integration_client_id: str = ""
     google_integration_client_secret: str = ""
-    google_integration_redirect_uri: str = "http://localhost:3000/integrations/google/callback"
+    google_integration_redirect_uri: str = (
+        "http://localhost:3000/integrations/google/callback"
+    )
 
     # Gmail Pub/Sub webhook settings
     gmail_pubsub_project_id: str = ""  # Google Cloud project ID
-    gmail_pubsub_topic: str = ""       # e.g. "gmail-notifications" (just the topic name, not full path)
+    gmail_pubsub_topic: str = (
+        ""  # e.g. "gmail-notifications" (just the topic name, not full path)
+    )
     # Expected `aud` claim on the OIDC JWT signed by Google Pub/Sub when
     # pushing notifications to our webhook. Must match the audience
     # configured on the Pub/Sub subscription (typically the public webhook
@@ -690,9 +825,7 @@ class Settings(BaseSettings):
                 "notifications are verified against."
             )
         if is_prod and self.webhook_dev_skip_sig:
-            raise ValueError(
-                "WEBHOOK_DEV_SKIP_SIG cannot be enabled in production."
-            )
+            raise ValueError("WEBHOOK_DEV_SKIP_SIG cannot be enabled in production.")
         if self.webhook_dev_skip_sig:
             _logger.warning(
                 "SECURITY: WEBHOOK_DEV_SKIP_SIG=true — Gmail webhook signature "
@@ -709,6 +842,12 @@ class Settings(BaseSettings):
     # ORG_DOMAIN_SLUGS={"example.com": "example"} (JSON).
     # ============================================================
     org_domain_slugs: dict[str, str] = {}
+
+    # Template ids to keep out of the Create Agent picker, comma-separated
+    # (SUPERAGENT_HIDDEN_TEMPLATES=dashboard_agent,image_creator). Hiding is a
+    # picker concern only: agents already created from a hidden template keep
+    # resolving it. Empty by default -- every template is offered.
+    superagent_hidden_templates: str = ""
 
     # ============================================================
     # Répertoires de travail. Historiquement codés en relatif
@@ -849,4 +988,12 @@ def get_settings() -> Settings:
     """Get application settings from environment variables or .env file."""
     _warn_duplicate_env_keys()
     _warn_env_keys_dropped_by_the_parser()
-    return Settings()
+    settings = Settings()
+    if settings.enable_python_script_tool:
+        _logger.warning(
+            "ENABLE_PYTHON_SCRIPT_TOOL is ON: the Python Script tool runs "
+            "arbitrary code. Intended for self-hosted single-tenant deployments "
+            "only — never enable it on a managed/multi-tenant server, and only "
+            "where the worker runs in a locked-down sandbox."
+        )
+    return settings

@@ -4,6 +4,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Enum,
     ForeignKey,
@@ -87,6 +88,10 @@ class User(Base):
     # Tokens minted before this instant are refused. NULL means never
     # revoked, which is every account until an administrator says otherwise.
     sessions_valid_from = Column(DateTime(timezone=True), nullable=True)
+    # Shared-model consumption before this instant no longer counts against
+    # the quota or the cap. NULL means never reset. The `llm_usage` history
+    # itself is never deleted.
+    token_usage_reset_at = Column(DateTime(timezone=True), nullable=True)
     mfa_secret = Column(String(255), nullable=True)
     onboarding_completed = Column(Boolean, default=False, nullable=False, server_default="false")
     email_verified = Column(Boolean, default=True, nullable=False, server_default="true")
@@ -221,6 +226,21 @@ class Integration(Base):
         return f"<Integration(user_id={self.user_id}, provider={self.provider}, username={self.provider_username})>"
 
 
+# Who handles a mail received on a webhook subscription — read from this
+# column, never inferred from an empty ``agent_id``:
+#   agent    -> the subscription's agent runs (``agent_id`` set)
+#   workflow -> the owner's ``email`` workflow triggers run, no agent
+#               (``agent_id`` NULL, core/workflow_mail_subscriptions.py)
+# A new kind is a new value here, in the CHECK below and in the worker.
+WEBHOOK_CONSUMER_AGENT = "agent"
+WEBHOOK_CONSUMER_WORKFLOW = "workflow"
+WEBHOOK_CONSUMERS = (WEBHOOK_CONSUMER_AGENT, WEBHOOK_CONSUMER_WORKFLOW)
+WEBHOOK_CONSUMER_CHECK = (
+    "(consumer = 'agent' AND agent_id IS NOT NULL)"
+    " OR (consumer = 'workflow' AND agent_id IS NULL)"
+)
+
+
 class WebhookSubscription(Base):
     """Stores Microsoft Graph (and future provider) webhook subscriptions.
 
@@ -266,8 +286,15 @@ class WebhookSubscription(Base):
     # Microsoft Graph mail subscriptions expire after at most 3 days; must be renewed
     expiration_datetime = Column(DateTime(timezone=True), nullable=True)
 
-    # Agent to invoke when a matching notification arrives
-    agent_id = Column(Integer, nullable=False)
+    # Who handles the mail: see WEBHOOK_CONSUMERS above.
+    consumer = Column(
+        String(20), nullable=False, default=WEBHOOK_CONSUMER_AGENT,
+        server_default=WEBHOOK_CONSUMER_AGENT,
+    )
+
+    # Agent to invoke when a matching notification arrives. Set if and only
+    # if consumer == "agent" (CHECK ck_webhook_subscriptions_consumer).
+    agent_id = Column(Integer, nullable=True)
 
     # Jinja-style template rendered into the agent's input message, e.g.:
     # "New email from {sender}: {subject}\n\n{body_preview}"
@@ -298,6 +325,17 @@ class WebhookSubscription(Base):
         # Fast lookup when filtering a user's subscriptions by provider and status
         # (the most common query pattern when dispatching incoming notifications)
         Index("ix_webhook_subscriptions_user_provider_status", "user_id", "provider", "status"),
+        # At most ONE workflow subscription per owner and provider: two on the
+        # same mailbox would deliver every mail twice, so every workflow would
+        # run twice. Also the guard when several workers reconcile at once.
+        Index(
+            "ux_webhook_subscriptions_workflow_owner",
+            "user_id", "provider",
+            unique=True,
+            postgresql_where=text("consumer = 'workflow'"),
+            sqlite_where=text("consumer = 'workflow'"),
+        ),
+        CheckConstraint(WEBHOOK_CONSUMER_CHECK, name="ck_webhook_subscriptions_consumer"),
     )
 
     def __repr__(self):
@@ -354,10 +392,18 @@ class WebhookLog(Base):
     user_id = Column(Integer, ForeignKey("user.user_id", ondelete="CASCADE"), nullable=False)
     subscription_id = Column(
         Integer,
-        ForeignKey("webhook_subscriptions.id", ondelete="CASCADE"),
-        nullable=False,
+        # SET NULL, not CASCADE: the execution history outlives its
+        # subscription (incident 2026-11-09, 11 179 logs deleted with one row).
+        ForeignKey("webhook_subscriptions.id", ondelete="SET NULL"),
+        nullable=True,
     )
-    agent_id = Column(Integer, nullable=False)
+    # Copied from the subscription at reception: who handled this mail.
+    consumer = Column(
+        String(20), nullable=False, default=WEBHOOK_CONSUMER_AGENT,
+        server_default=WEBHOOK_CONSUMER_AGENT,
+    )
+    # Set if and only if consumer == "agent" (CHECK ck_webhook_logs_consumer).
+    agent_id = Column(Integer, nullable=True)
     trigger_event = Column(String(50), nullable=False)  # "created", "updated", etc.
     # Microsoft Graph message resource id (or equivalent for other providers).
     # Used both for idempotent dedup and for the worker to re-fetch the
@@ -399,6 +445,7 @@ class WebhookLog(Base):
 
     __table_args__ = (
         Index("ix_webhook_logs_user_sub", "user_id", "subscription_id"),
+        CheckConstraint(WEBHOOK_CONSUMER_CHECK, name="ck_webhook_logs_consumer"),
         # Worker pick scan: find the next pending/retrying row whose
         # next_attempt_at has elapsed. The (status, next_attempt_at, id)
         # composite keeps the oldest-first FIFO ordering cheap.
@@ -527,6 +574,115 @@ class BusinessIntelligence(Base):
     )
 
 
+class BIForecastSnapshot(Base):
+    """Instantané d'une réponse de prévision, pour le suivi en boucle fermée
+    (contrat étape 5 §3).
+
+    Un graphique de prévision relié à un `chart_id` voit chacune de ses
+    réponses enregistrées ici ; les réels qui arrivent ensuite (dans une
+    requête ultérieure) sont comparés au point que l'instantané le plus
+    récent, antérieur à leur date, avait prévu. `owner`/`organization_id`
+    reprennent le modèle d'accès de `business_intelligence` (propriétaire du
+    graphique), pas un droit propre à cette table.
+    """
+
+    __tablename__ = "bi_forecast_snapshots"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    chart_id = Column(String(36), nullable=False)
+    owner = Column(String(255), nullable=False)
+    organization_id = Column(String(255), nullable=False)
+    config_hash = Column(String(64), nullable=False)
+    history_end = Column(Date, nullable=False)
+    frequency = Column(String(20), nullable=True)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "chart_id",
+            "config_hash",
+            "history_end",
+            name="uq_bi_forecast_snapshot_chart_config_history",
+        ),
+        Index("idx_bi_forecast_snapshot_chart", "chart_id"),
+        {"schema": settings.db_schema},
+    )
+
+
+class BIForecastAlert(Base):
+    """Reservation de notification de rupture de prevision (contrat etape 7
+    SS2c) : une ligne par (chart_id, group_key, level_key, date) deja
+    notifiee, pour ne jamais renvoyer deux fois la meme alerte a chaque
+    affichage du widget. `group_key`/`level_key` normalisent `None` en
+    chaine vide -- deux NULL ne sont jamais egaux dans une
+    UniqueConstraint (Postgres comme SQLite), donc les laisser nullable
+    romprait le dedoublonnage pour toute serie sans hierarchie.
+
+    Creation idempotente comme `BIForecastSnapshot`, via
+    `helpers.core_tables.ensure_core_tables` (`create_all(checkfirst=True)`).
+    """
+
+    __tablename__ = "bi_forecast_alerts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    chart_id = Column(String(36), nullable=False)
+    group_key = Column(String(255), nullable=False, default="")
+    level_key = Column(String(50), nullable=False, default="")
+    date = Column(Date, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "chart_id",
+            "group_key",
+            "level_key",
+            "date",
+            name="uq_bi_forecast_alert_chart_group_level_date",
+        ),
+        Index("idx_bi_forecast_alert_chart", "chart_id"),
+        {"schema": settings.db_schema},
+    )
+
+
+class BIDashboardDigest(Base):
+    """Abonnement d'un proprietaire a un resume periodique (et aux alertes KPI)
+    d'un tableau de bord spec v2 : une ligne par (dashboard_id, owner_email).
+
+    Table additive, creee idempotemment par `helpers.core_tables.ensure_core_tables`
+    (`create_all(checkfirst=True)`) comme `BIForecastAlert` : aucune table ni
+    colonne existante n'est touchee. Retour arriere : `DROP TABLE
+    bi_dashboard_digests` (rien d'autre ne la reference).
+
+    `next_digest_at` / `next_alert_check_at` servent de verrou de ligne (UPDATE
+    conditionnel) entre repliques, comme `workflow_triggers.next_run_at`.
+    `bad_components` (JSON, liste d'ids de composants KPI) memorise les KPI deja
+    signales en `bad` : une alerte n'est emise qu'au passage en `bad`.
+    """
+
+    __tablename__ = "bi_dashboard_digests"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    dashboard_id = Column(String(36), nullable=False)
+    owner_email = Column(String(255), nullable=False)
+    frequency = Column(String(10), nullable=False, default="weekly")  # weekly | daily
+    weekday = Column(Integer, nullable=True)  # 0 = lundi ; None pour daily
+    hour = Column(Integer, nullable=False, default=8)
+    timezone = Column(String(64), nullable=False, default="Europe/Paris")
+    alerts_enabled = Column(Boolean, nullable=False, default=True)
+    next_digest_at = Column(DateTime(timezone=True), nullable=False)
+    next_alert_check_at = Column(DateTime(timezone=True), nullable=False)
+    last_sent_at = Column(DateTime(timezone=True), nullable=True)
+    bad_components = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("dashboard_id", "owner_email", name="uq_bi_dashboard_digest_dashboard_owner"),
+        Index("idx_bi_dashboard_digest_next", "next_digest_at"),
+        {"schema": settings.db_schema},
+    )
+
+
 class OAuthState(Base):
     """One-time CSRF state tokens for OAuth authorisation flows.
 
@@ -636,3 +792,130 @@ class LlmUsage(Base):
             f"<LlmUsage(id={self.id}, agent_id={self.agent_id}, "
             f"model={self.model!r}, total_tokens={self.total_tokens})>"
         )
+
+
+class BugReport(Base):
+    """Un défaut signalé depuis l'application, avec de quoi le reproduire.
+
+    Les colonnes `*_json` portent des listes ou des objets sérialisés
+    plutôt que des tables filles : elles ne sont jamais interrogées ligne
+    par ligne, seulement lues en bloc avec le signalement qu'elles
+    documentent. Trois tables de plus auraient coûté trois jointures pour
+    aucune requête existante.
+
+    `user_id` est SET NULL et non CASCADE, et `reporter_email` est
+    recopié : un compte supprimé n'efface pas le bug qu'il a trouvé.
+    """
+
+    __tablename__ = "bug_reports"
+    __table_args__ = (
+        Index("ix_bug_reports_status_created", "status", "created_at"),
+        Index("ix_bug_reports_fingerprint", "fingerprint"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(
+        Integer,
+        ForeignKey("user.user_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    reporter_email = Column(String(320))
+
+    title = Column(String(200), nullable=False)
+    # « Où j'étais », dans les mots de l'utilisateur. Le contexte machine
+    # (route, écran, fil de navigation) est dans `context_json` ; celui-ci
+    # dit ce que la route ne dit pas — l'onglet, l'agent, l'intention.
+    where_i_was = Column(Text)
+    what_i_did = Column(Text)
+    expected = Column(Text)
+    observed = Column(Text)
+
+    # Zone fonctionnelle, déduite de la route puis corrigeable au triage.
+    # Colonne texte et non ENUM Postgres : la liste s'allonge à chaque
+    # fonctionnalité du produit, et un ALTER TYPE pour ça serait une
+    # migration bloquante par nouveauté.
+    area = Column(String(40), nullable=False, default="other")
+    severity = Column(String(20), nullable=False, default="major")
+    status = Column(String(30), nullable=False, default="new")
+
+    # Regroupement : même empreinte = même défaut. `occurrences` ne vit
+    # que sur la ligne canonique ; les suivantes portent `duplicate_of`.
+    fingerprint = Column(String(32), nullable=False)
+    occurrences = Column(Integer, nullable=False, default=1)
+    duplicate_of = Column(
+        Integer, ForeignKey("bug_reports.id", ondelete="SET NULL"), nullable=True
+    )
+
+    route = Column(String(512))
+    # De quel processus serveur viennent les lignes de log jointes. Sans
+    # lui, un redéploiement rend l'extrait indatable (cf th2logger).
+    run_id = Column(String(100))
+    server_version = Column(String(50))
+
+    context_json = Column(Text)
+    api_calls_json = Column(Text)
+    console_json = Column(Text)
+    server_logs_json = Column(Text)
+    request_ids_json = Column(Text)
+
+    # Chemin dans le storage (S3 ou disque), jamais l'image elle-même :
+    # une capture PNG en base gonfle chaque SELECT de la liste.
+    screenshot_path = Column(String(500))
+
+    issue_url = Column(String(500))
+    issue_number = Column(Integer)
+    admin_note = Column(Text)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    def __repr__(self):
+        return (
+            f"<BugReport(id={self.id}, severity={self.severity!r}, "
+            f"status={self.status!r}, fingerprint={self.fingerprint!r})>"
+        )
+
+
+class BugReportEvent(Base):
+    """Ce qui est arrivé à un signalement, dans l'ordre.
+
+    Une ligne par transition : création, doublon reçu, statut, sévérité ou
+    zone changés, note modifiée, issue créée, issue fermée, retard alerté.
+    `updated_at` sur le signalement ne disait que « quelque chose a bougé » ;
+    ce journal dit quoi, qui, et quand.
+
+    Il sert aussi de mémoire à la veille : la dernière alerte envoyée est lue
+    ici, en base, et survit donc aux redémarrages du service — une mémoire en
+    processus relancerait une alerte à chaque déploiement.
+
+    Le contenu d'une note d'administrateur n'y est jamais recopié.
+    """
+
+    __tablename__ = "bug_report_events"
+    # Même convention que `BugReport` : pas de schéma dans le modèle, le
+    # `search_path` de la connexion le fournit. Un schéma ici ferait chercher
+    # à la clé étrangère une table `schema.bug_reports` que la métadonnée ne
+    # connaît que sous le nom `bug_reports`.
+    __table_args__ = (
+        Index("ix_bug_report_events_report_created", "bug_report_id", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    bug_report_id = Column(
+        Integer,
+        ForeignKey("bug_reports.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind = Column(String(40), nullable=False)
+    actor_user_id = Column(
+        Integer,
+        ForeignKey("user.user_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    from_value = Column(String(60))
+    to_value = Column(String(60))
+    detail = Column(Text)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+

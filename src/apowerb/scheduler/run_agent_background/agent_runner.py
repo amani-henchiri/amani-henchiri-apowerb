@@ -216,9 +216,14 @@ async def run_agent_from_refresh_token(
     Returns:
         Execution result with token_rotated flag
     """
+    from apowerb.core import run_main
     from apowerb.scheduler import run_agent_background as _pkg
     from apowerb.scheduler.mage import get_orchestrator
 
+    run_id: str | None = None
+    # Rien n'a encore été appelé : tant que l'agent ne tourne pas, un échec
+    # ne laisse aucun effet de bord derrière lui.
+    tools_executed: list[str] | None = []
     try:
         # Decode and validate agent refresh token
         logger.info("[REFRESH] Decoding agent refresh token")
@@ -262,6 +267,15 @@ async def run_agent_from_refresh_token(
 
         # Convert message to ADK format
         new_message = convert_to_adk_message_format(new_message_raw)
+
+        # Consigné dès que le propriétaire est connu, avant tout ce qui peut
+        # échouer : un run planifié raté doit se retrouver dans la liste.
+        run_id = run_main.start_run_safely(
+            trigger="schedule",
+            owner_id=user_id,
+            agent_ids=[agent_id] if agent_id else [],
+            config={"agent_name": agent_name, "new_message": new_message},
+        )
 
         # Resolve agent name to folder name
         folder_name = _pkg.get_agent_folder_name(agent_name)
@@ -323,15 +337,25 @@ async def run_agent_from_refresh_token(
             plan=await resolve_owner_plan(user_id),
         )
 
-        result = await _pkg.run_adk_agent(
-            agent_name=folder_name,
-            user_id=user_id,
-            session_id=session_id,
-            run_mode=adk_run_mode,
-            new_message=new_message,
-            streaming=streaming,
-            token=adk_access_token,  # access token (ADKAuthMiddleware requires type=="access")
-        )
+        try:
+            result = await _pkg.run_adk_agent(
+                agent_name=folder_name,
+                user_id=user_id,
+                session_id=session_id,
+                run_mode=adk_run_mode,
+                new_message=new_message,
+                streaming=streaming,
+                token=adk_access_token,  # access token (ADKAuthMiddleware requires type=="access")
+            )
+        except Exception:
+            # La réponse est perdue, mais la session a gardé les appels
+            # d'outils faits avant l'échec — c'est eux qui décident du rejeu.
+            tools_executed = await run_main.executed_tools_in_session(
+                folder_name, user_id, session_id, adk_access_token
+            )
+            raise
+        tools_executed = run_main.executed_tools(result)
+        run_main.settle_run(run_id, run_main.STATUS_SUCCESS, None, tools_executed)
 
         # Token rotation: Create new token and update Mage trigger
         token_rotated = False
@@ -405,7 +429,13 @@ async def run_agent_from_refresh_token(
 
     except ValueError as e:
         logger.error(f"[REFRESH] Validation error: {str(e)}")
+        run_main.settle_run(
+            run_id, run_main.STATUS_ERROR, run_main.failure_cause(e), tools_executed
+        )
         raise
     except Exception as e:
         logger.error(f"[REFRESH] Agent execution failed: {str(e)}", exc_info=True)
+        run_main.settle_run(
+            run_id, run_main.STATUS_ERROR, run_main.failure_cause(e), tools_executed
+        )
         raise

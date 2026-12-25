@@ -24,6 +24,7 @@ from logging import getLogger
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from apowerb.auth.dependencies import get_current_user
+from apowerb.core.agent_runtime_sync import drop_cached_agent
 from apowerb.users import schemas as user_schemas
 
 logger = getLogger(__name__)
@@ -45,6 +46,27 @@ def _folder_name_for(agent_id: str) -> str:
     return agent_id
 
 
+def invalidate_agent_runtime(app_state, agent_id: str) -> bool:
+    """Drop the cached module and runner of ``agent_id`` so its next run rebuilds it.
+
+    Every run goes through ADK's ``/run``, which serves the runner cached in
+    ``runner_dict``; the agent module only calls ``to_agent()`` at import time.
+    Without this, a definition written to the database stays invisible until a
+    manual reload or a restart (Réf. roadmap 93).
+
+    Returns False when the ADK handles are not on ``app_state``.
+    """
+    agent_loader = getattr(app_state, "adk_agent_loader", None)
+    adk_server = getattr(app_state, "adk_web_server", None)
+    if agent_loader is None or adk_server is None:
+        return False
+
+    # Only this process: the other workers notice the change themselves at
+    # their next run (see core.agent_runtime_sync).
+    drop_cached_agent(adk_server, _folder_name_for(str(agent_id)))
+    return True
+
+
 @router.post(
     "/{agent_id}/reload",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -56,10 +78,7 @@ async def reload_agent(
     _user: user_schemas.User = Depends(get_current_user),
 ):
     """Invalidate the ADK caches for ``agent_id`` so the next run rebuilds it."""
-    agent_loader = getattr(request.app.state, "adk_agent_loader", None)
-    adk_server = getattr(request.app.state, "adk_web_server", None)
-
-    if agent_loader is None or adk_server is None:
+    if not invalidate_agent_runtime(request.app.state, agent_id):
         logger.error(
             "[agent-reload] ADK handles missing on app.state — cannot reload %s",
             agent_id,
@@ -69,41 +88,8 @@ async def reload_agent(
             detail="ADK runtime is not available for hot reload on this server.",
         )
 
-    app_name = _folder_name_for(agent_id)
-
-    try:
-        agent_loader.remove_agent_from_cache(app_name)
-    except Exception as exc:
-        logger.warning(
-            "[agent-reload] remove_agent_from_cache(%s) raised %s: %s",
-            app_name,
-            type(exc).__name__,
-            exc,
-        )
-    # Only queue the runner for cleanup if one actually exists: ADK's
-    # close_runners([None]) crashes with ``'NoneType' object has no
-    # attribute 'close'`` otherwise. When the agent has never been
-    # instantiated in this process, dropping the module cache via
-    # remove_agent_from_cache is already enough — the next request will
-    # build a fresh runner from scratch.
-    try:
-        runner_dict = getattr(adk_server, "runner_dict", None) or {}
-        if app_name in runner_dict:
-            adk_server.runners_to_clean.add(app_name)
-        else:
-            logger.debug(
-                "[agent-reload] no live runner for %s — skipping cleanup queue",
-                app_name,
-            )
-    except Exception as exc:
-        logger.warning(
-            "[agent-reload] could not mark runner %s for cleanup: %s",
-            app_name,
-            exc,
-        )
-
     logger.info(
         "[agent-reload] agent %s marked for hot reload (user=%s)",
-        app_name,
+        _folder_name_for(agent_id),
         _user.email,
     )

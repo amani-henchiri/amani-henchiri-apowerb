@@ -1,27 +1,167 @@
-# apowerb
+<div align="center">
 
-Agentic framework for building and deploying AI agents: flexible orchestration, custom
-tool integration, RAG, Text-to-SQL, webhooks and scheduled runs.
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-thaink%C2%B2-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/company/thaink2)
+[![YouTube](https://img.shields.io/badge/YouTube-@thaink2-FF0000?logo=youtube&logoColor=white)](https://www.youtube.com/@thaink2)
+[![GitHub stars](https://img.shields.io/github/stars/apowerb/apowerb?style=social)](https://github.com/apowerb/apowerb/stargazers)
+[![PyPI version](https://img.shields.io/pypi/v/apowerb?logo=pypi&logoColor=white)](https://pypi.org/project/apowerb/)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-This repository is the **open-source core**. Some capabilities named in the product —
-billing, usage metering, prospection, identity-provider sign-in, multi-factor
-authentication, agent evaluation, supervision, organisation management — ship as separate
-commercial bricks and are **absent here**. Where the core holds a hook for one, it is
-documented as such. A `404` on those routes means "not in this edition", not "object not
-found".
+<br>
 
-The **administration panel is part of this edition**: users, groups, permissions, MFA
-enforcement. Only the management of *organisations* is sold separately — deciding which
-tenant a person belongs to governs other people's reach, rather than serving whoever runs
-the install.
+[![Join our Discord](https://img.shields.io/badge/Join%20our%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.com/channels/1470717940075597896)
+[![Read the Docs](https://img.shields.io/badge/Read%20the%20Docs-6E56CF?style=for-the-badge&logo=readthedocs&logoColor=white)](https://docs.apowerb.com)
 
-Full documentation: [docs.apowerb.com](https://docs.apowerb.com).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/hero-light.png">
+  <img alt="apowerb, the open-source runtime for humans and AI agents" src="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/hero-light.png" width="100%">
+</picture>
+
+<br>
+
+**Build, run and govern AI agents that work while you don't.**
+
+The open-source agentic framework to build, orchestrate, and operate production AI agents.
+
+<p align="center">
+  <a href="https://docs.apowerb.com/">Documentation</a> •
+  <a href="https://docs.apowerb.com/quickstart">Quickstart</a> •
+  <a href="https://docs.apowerb.com/api-reference/introduction">API Reference</a> •
+  <a href="https://docs.apowerb.com/deployment/dockercompose">Deployment</a> •
+  <a href="https://thaink2.com">thaink2</a>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/features-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/features-light.png">
+  <img alt="RAG, Text-to-SQL, Orchestration, Email triggers, Multi-LLM, REST API + UI" src="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/features-light.png" width="100%">
+</picture>
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/workflow-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/workflow-light.png">
+  <img alt="Step 1, build: define the agent in the UI or the database. Step 2, equip: give it knowledge and tools. Step 3, run: watch every step." src="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/workflow-light.png" width="100%">
+</picture>
+
+</div>
+
+---
+
+apowerb is an open-source platform to build, run and govern AI agents in
+production. It covers multi-agent orchestration, RAG and Text-to-SQL, MCP servers
+and built-in business tools, email- and schedule-triggered runs, token quotas and
+session audit. You can self-host it with Docker Compose or Helm. The core is
+Apache-2.0; a few enterprise modules (billing, identity-provider sign-in, MFA,
+agent evaluation, the supervision screen) are sold separately by thaink².
+
+- **Build agents** from the web interface or the REST API — instructions, model,
+  tools, knowledge bases — and compose them: sequential, parallel, loop, sub-agents.
+- **Connect them to your systems**: any MCP server, plus built-in tools for Google
+  Workspace, Microsoft 365, GitHub, HubSpot, Pipedrive, Odoo, SQL databases,
+  Oracle, MongoDB, S3, web search, OCR, speech and sandboxed Python.
+- **Ground them in your data** with built-in RAG (files, URLs, databases, S3)
+  and Text-to-SQL.
+- **Run them without you**: on a schedule, or triggered by a new Gmail or
+  Outlook message.
+- **Operate them in production**: streaming responses, auditable session
+  traces, per-user token quotas, revocable sessions, encrypted secrets, users,
+  groups and permissions.
+
+Built on **FastAPI**, **Google ADK** and **LiteLLM**, so it works with Anthropic,
+OpenAI, Mistral, Gemini, Azure AI Foundry, OVHcloud and any other LiteLLM provider.
+Bring your own model key.
+
+### What people build with it
+
+- **Inbox triage**: a new Outlook or Gmail message triggers an agent that reads it,
+  classifies it, looks up the customer in the CRM and drafts the reply.
+- **Morning reports**: a scheduled agent asks the database in plain language
+  (Text-to-SQL), turns the result into a chart and mails the summary.
+- **Document assistants**: agents answer from your contracts, procedures or
+  SharePoint files through RAG.
+- **Back-office automation**: create deals in HubSpot or Pipedrive, update Odoo
+  records, file documents in OneDrive or Drive — from a conversation or unattended.
+
+### How it differs
+
+- **Unattended by design**: webhooks and schedules start agents without anyone in
+  the chat, and every run leaves an auditable session trace.
+- **Business systems first**: Microsoft 365, Google Workspace, ERPs, CRMs and SQL
+  databases are built-in tools, not a plugin hunt.
+- **Production controls in the open-source core**: users, groups, permissions,
+  per-user token quotas, revocable sessions, encrypted secrets.
+- **Not a canvas**: agents are defined in the web interface or through the REST
+  API, stored in PostgreSQL and run on Google ADK — scriptable, reviewable and
+  reproducible.
+
+### See it in action
+
+<table>
+<tr>
+<td width="33%" align="center">
+<img src="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/gif-build.gif" alt="Creating an agent in the Agent Factory" width="100%"><br>
+<b>Build an agent</b><br>
+Define it in the UI or through the REST API
+</td>
+<td width="33%" align="center">
+<img src="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/gif-knowledge.gif" alt="Connecting a database and asking it questions" width="100%"><br>
+<b>Add tools and knowledge</b><br>
+RAG, Text-to-SQL, 44 tool modules
+</td>
+<td width="33%" align="center">
+<img src="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/gif-run.gif" alt="Running the agent and turning answers into a dashboard" width="100%"><br>
+<b>Run and watch</b><br>
+See exactly what it did
+</td>
+</tr>
+</table>
+
+<div align="center">
+
+<a href="https://cdn.jsdelivr.net/gh/apowerb/apowerb@main/.github/assets/readme/jev-demo.mp4"><img src="https://raw.githubusercontent.com/apowerb/apowerb/main/.github/assets/readme/jev-demo-poster.jpg" alt="Watch the 75-second demo: a decision workflow powered by Jev" width="80%"></a>
+
+<sub>Build a decision workflow in a few clicks: trigger, classify, route.</sub>
+
+[▶ More demos on YouTube](https://www.youtube.com/@thaink2)
+
+</div>
+
+---
+
+## Quick start
+
+Three commands, a database included, and **nothing to fill in**:
+
+```bash
+git clone https://github.com/apowerb/apowerb-hosting.git && cd apowerb-hosting
+cp .env.example .env && ./scripts/generate-secrets.sh
+docker compose -f docker-compose/docker-compose.yml --env-file .env up -d
+```
+
+The interface is on [http://localhost:3000](http://localhost:3000), the API on
+port `8000`. `generate-secrets.sh` writes the random values the stack needs, and
+Postgres runs inside the stack — there is no external database to provide.
+
+Agents need a model to answer, and that is the one thing this cannot invent for
+you. Add your own key in the interface, or declare a shared one in `.env`
+(`DEFAULT_LLM_MODEL` and `DEFAULT_LLM_API_KEY`). Until then everything else
+works and the model simply does not appear in the list.
+
+[`apowerb-hosting`](https://github.com/apowerb/apowerb-hosting) holds this
+stack, plus Kubernetes manifests, a Helm chart and a Traefik overlay.
+[Installation from source](#installation-from-source) below is the other path:
+it wants your own PostgreSQL.
 
 ## Table of Contents
 
+- [Quick start](#quick-start)
 - [Features](#features)
+- [Open-source core and commercial bricks](#open-source-core-and-commercial-bricks)
 - [Prerequisites](#prerequisites)
-- [Installation](#installation)
+- [Installation from source](#installation-from-source)
 - [Configuration](#configuration)
 - [Running](#running)
 - [CLI](#cli)
@@ -33,9 +173,10 @@ Full documentation: [docs.apowerb.com](https://docs.apowerb.com).
 - [RAG (Retrieval-Augmented Generation)](#rag-retrieval-augmented-generation)
 - [Text-to-SQL](#text-to-sql)
 - [SSE Streaming](#sse-streaming)
-- [Credits and billing](#credits-and-billing)
+- [Token metering and quotas](#token-metering-and-quotas)
 - [Scheduled runs](#scheduled-runs)
 - [Agent Hub](#agent-hub)
+- [Supported Models](#supported-models)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
 
@@ -43,38 +184,79 @@ Full documentation: [docs.apowerb.com](https://docs.apowerb.com).
 
 ## Features
 
-- **REST API** based on FastAPI with automatic OpenAPI documentation
-- **Google ADK** (Agent Development Kit) for agent management and execution
-- **LiteLLM** for multi-model compatibility (Anthropic, OpenAI, Mistral, Google, OVHcloud, etc.)
+**Agents**
+- **Google ADK** (Agent Development Kit) for agent definition and execution
+- **LiteLLM** for multi-model compatibility (Anthropic, OpenAI, Mistral, Google, Azure AI Foundry, OVHcloud, and more)
 - **Multi-pattern orchestration**: base, parallel, sequential, loop
-- **Sub-agents**: hierarchical agent composition
-- **Modular tool system** with 31 tool modules (Google Workspace, Microsoft 365, databases, RAG, etc.)
-- **RAG as a Service**: index files, URLs, databases, and S3 into knowledge bases
-- **Text-to-SQL**: natural language to SQL query conversion
-- **Webhooks**: Gmail (Pub/Sub) and Outlook (Graph API) push notifications to trigger agents
-- **OAuth integrations**: GitHub, Google, Microsoft, LinkedIn
-- **SSE streaming**: real-time agent responses, RAG progress, and notifications
+- **Sub-agents** for hierarchical composition, and **skills** and **workflows** for reusable steps
+- **Persistent sessions** with conversation context and history compaction
+- **Guardrails** on inputs and outputs, and admission control for runs
 - **Artifact generation**: agents can create and execute code files
 - **Agent Hub**: publish and clone agents across organizations
+
+**Data and integrations**
+- **MCP servers**: attach your own over HTTP; the `stdio` transport is opt-in (`MCP_STDIO_ENABLED=1`) because it runs a command on the host
+- **Modular tool system**: Google Workspace, Microsoft 365, GitHub, CRMs, databases, RAG, and more — see [Available Tools](#available-tools)
+- **RAG as a Service**: index files, URLs, databases, and S3 into knowledge bases
+- **Text-to-SQL**: natural language to SQL query conversion
+- **BI**: charts, dashboards and datasets built from agent results
+- **OAuth workspace integrations**: Google, Microsoft, GitHub
+
+**Automation**
+- **Webhooks**: Gmail (Pub/Sub) and Outlook (Graph API) push notifications trigger agents
 - **Scheduled runs**: cron-based agent execution, driven by an external orchestrator
-- **Supervision**: an auditable session list, scoped to what the caller may read
+- **SSE streaming**: real-time agent responses, RAG progress, and notifications
+
+**Operations and security**
+- **REST API** based on FastAPI, with a CLI for agent and server management
+- **Administration panel**: users, groups, permissions, and a per-user MFA requirement once the MFA brick is loaded
+- **Session audit**: an auditable session list and traces, scoped to what the caller may read
+- **Token metering** with a monthly per-user quota on the shared model
 - **Revocable sessions**: a per-account cut-off that refuses tokens minted before it
-- **Persistent sessions** with conversation context
-- **PostgreSQL database** with auto-migrations
 - **Encryption** for API keys, tokens, and sensitive data
-- **Full CLI** for agent and server management
+- **Bug reports**: any user files a defect from the app; the server attaches the server
+  log lines of the failing request (correlated by `X-Request-ID`), where the user was,
+  and an optional consented screenshot. Reviewed in a triage screen before any issue
+  is created — and the GitHub sink refuses a public repository
+- **PostgreSQL database** with auto-migrations
+
+---
+
+## Open-source core and commercial bricks
+
+This repository is the **open-source core**, and everything listed above is in it.
+thaink² sells a few additional capabilities as separate **bricks** that plug into
+the core through documented hooks:
+
+| Brick | What it adds on top of the core |
+|-------|--------------------------------|
+| Billing | Credit packages, Stripe checkout, crediting logic |
+| Consumption analysis | Usage broken down per agent, per tool and per user (the metering itself is in the core) |
+| Supervision screen | The supervision UI (session list and traces are served by the core) |
+| Agent evaluation | Evaluation of agents |
+| Prospection | Prospection and campaigns |
+| Identity-provider sign-in | Sign-in with GitHub, Google, Microsoft, LinkedIn |
+| Multi-factor authentication | MFA enrolment and challenge (`/api/auth/mfa/*`). The core stores and enforces the per-user requirement, and refuses it (`409 mfa_not_available`) while no second factor can be enrolled |
+| Organisation management | Creating, renaming, deleting organisations and moving people between them |
+
+On a core-only install, the routes of an absent brick answer `404`: that means
+"not in this edition", not "object not found". Bricks are loaded through
+`TH2_EXTENSIONS` (see [Extensions](#extensions)).
 
 ---
 
 ## Prerequisites
 
-- Python 3.13+
+The [quick start](#quick-start) above needs **Docker and Docker Compose**, and
+nothing else. What follows is for running the core from its sources:
+
+- Python 3.11+ (CI runs on 3.13)
 - PostgreSQL
 - UV (package manager)
 
 ---
 
-## Installation
+## Installation from source
 
 1. **Install UV and create virtual environment**:
 
@@ -112,15 +294,27 @@ cp .env.example .env
 
 ### Required Variables
 
+**On the [quick start](#quick-start) path, none of these are yours to fill in**
+— the Compose stack wires the database and generates the key. This section is
+for an installation that brings its own PostgreSQL.
+
+Five settings, and the server refuses to boot without them
+(`RUNTIME_REQUIRED_FIELDS` in `configs/settings.py`):
+
 | Variable | Description |
 |----------|-------------|
 | `DB_HOST` | PostgreSQL database host |
-| `DB_PORT` | Port (default: `5432`) |
 | `DB_NAME` | Database name |
 | `DB_USER` | Database username |
 | `DB_PASSWORD` | Database password |
-| `DB_SCHEMA` | Schema (default: `public`) |
-| `ENCRYPT_KEY` | Encryption key for secrets and JWT signing |
+| `ENCRYPT_KEY` | Encryption key for secrets and JWT signing — a url-safe base64 32-byte key, `Fernet.generate_key()` |
+
+Two more are read from the same block and are **not** required, each having a
+default: `DB_PORT` (`5432`) and `DB_SCHEMA` (`public`).
+
+`TEST_TOKEN` is **not** required either, and has not been since 0.2.x. The only
+middleware that reads it is mounted nowhere, so demanding it forced every
+deployment to invent one. An `.env` that still carries it is harmless.
 
 ### Optional Variables
 
@@ -179,7 +373,7 @@ origin and sends it with the code exchange. Setting them changes nothing.
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:3000` | The origin whitelist CORS actually uses (comma-separated) |
 | `FRONTEND_URLS` | `http://localhost:3000` | Despite the name, **not** read by CORS — only used to derive the Outlook mail OAuth callback |
 
-#### OAuth — User Login
+#### OAuth — User Login (identity-provider brick)
 
 | Variable | Description |
 |----------|-------------|
@@ -214,13 +408,14 @@ origin and sends it with the code exchange. Setting them changes nothing.
 | `GMAIL_PUBSUB_PROJECT_ID` | Google Cloud project ID |
 | `GMAIL_PUBSUB_TOPIC` | Pub/Sub topic name (just the name, not the full path) |
 
-#### RAG & Webhooks
+#### RAG
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PUBLIC_BASE_URL` | `http://localhost:8000` | Public URL of this apowerb instance |
 | `RAG_WEBHOOK_SECRET` | `th2-webhook-default-secret` | HMAC-SHA256 secret for RAG webhooks (change in production!) |
 | `RAG_BASE_URL` | — | RAG API base URL (th2llm) |
+
+The RAG service calls back on `PUBLIC_BASE_URL` (see [Public URLs](#public-urls)).
 
 #### Stripe (billing brick)
 
@@ -370,9 +565,8 @@ apowerb/
 └── pyproject.toml
 ```
 
-Routers not to look for here — they arrive with the bricks: billing, usage, prospection,
-identity-provider sign-in, MFA, evaluation, supervision, organisation management
-(`/api/admin/organizations*`). The rest of `/api/admin` is here.
+Routers that arrive with the bricks are not in this tree — see
+[Open-source core and commercial bricks](#open-source-core-and-commercial-bricks).
 
 ### Startup Sequence
 
@@ -398,6 +592,8 @@ Route families in this edition, all under `/api` unless noted:
 |--------|----------------|
 | `auth` | Email/password login, refresh, logout, password reset, email verification |
 | `users` | User CRUD, `me` |
+| `admin` | Users, groups, permissions, MFA requirement |
+| `bug-reports` | In-app defect reports, triage, and the reviewed GitHub issue sink |
 | `agents` | Agent CRUD, reload, status, template resync, run |
 | `adk` | ADK execution: run, streaming (`run_sse`), sessions, titles, traces |
 | `tools`, `tools_config` | Tool registry and per-agent tool configuration |
@@ -412,17 +608,21 @@ Route families in this edition, all under `/api` unless noted:
 | `emailing` | Outlook mail OAuth flow, shared mailboxes |
 | `webhooks` | Subscription CRUD and inbound push dispatch |
 | `notifications` | User notifications and SSE stream |
-| `supervision` | Session list for audit, scoped to what the caller may read |
+| `supervision` | Session list and session trace for audit (`/api/adk/sessions*`), scoped to what the caller may read |
 | `scheduler` | Scheduled runs through the configured orchestrator |
 | `charts`, `dashboards`, `bi-*` | BI: charts, dashboards, datasets, refresh, stats |
 | `share` | Shareable conversation links |
 | `api-keys` | Saved provider keys |
 | `config`, `health` | Public configuration, liveness |
 
-Absent from this edition, provided by bricks: `billing`, `usage`, `prospection`,
-`campaigns`, MFA (`/api/auth/mfa/*`), identity-provider sign-in (`/api/users/{github,google,microsoft,linkedin}`),
-evaluation, supervision, and organisation management (`/api/admin/organizations*`). They
-answer `404` here. The rest of `/api/admin` — users, groups, permissions — is served here.
+Served by bricks, and answering `404` here: `billing`, `usage`, `prospection`,
+`campaigns`, MFA (`/api/auth/mfa/*`), identity-provider sign-in
+(`/api/users/{github,google,microsoft,linkedin}`), evaluation, and organisation
+management (`/api/admin/organizations*`).
+
+Who may read another account's session is answered by the core
+(`register_supervision_scope`, wired to the superadmin check); the supervision
+**screen** is what the brick provides.
 
 ### Upgrading: organisation management left the core
 
@@ -431,14 +631,14 @@ served by a brick rather than by the core. **The mechanism stayed**, deliberatel
 
 - the `admin_organization` and `admin_org_member` tables are still created here, and
   existing rows are left untouched;
-- an administrator is still bounded by the organisation he belongs to, so a boundary
+- an administrator is still bounded by the organisation they belong to, so a boundary
   drawn before the upgrade keeps being enforced after it;
 - a user's organisation is still reported by `/api/admin/users` and `/api/admin/me`.
 
 What an install without the brick loses is the ability to **create, rename, delete** an
 organisation or to move somebody between two. If you never created one, nothing changes:
 with no organisation to belong to, an administrator who is not a superadmin administers
-only himself — which is what this build already did.
+only their own account — which is what this build already did.
 
 ## Available Tools
 
@@ -455,38 +655,57 @@ only himself — which is what this build already did.
 | Tool Module | Functions |
 |-------------|-----------|
 | `outlook_mail` | List, search, read, send emails, list folders, download attachments |
-| `onedrive` | List, search, read, download, upload files, create folders, delete, shared files |
+| `onedrive_read`, `onedrive_write` | List, search, read, download, upload, update files, create folders, delete, shared files |
 | `teams` | List chats, get/send messages, reply, search, create group chats, list members |
+| `sharepoint` | Find sites, browse and search document libraries, read files (text, CSV, Excel, Word, PDF) — read-only, `Sites.Read.All` |
+
+### Developer & Business Apps
+| Tool Module | Functions |
+|-------------|-----------|
+| `github` | List repositories, read files, search code, read pull requests, index repository docs |
+| `hubspot`, `marketing` | HubSpot contacts and deals, sales leads |
+| `pipedrive` | Create and search Pipedrive deals and people |
+| `odoo` | Search, read, create and update Odoo records |
+| `datadog` | Send application logs to Datadog |
 
 ### Data & Database
 | Tool Module | Functions |
 |-------------|-----------|
-| `database` | Generic database queries, SQL execution |
+| `database`, `database_mcp` | Generic database queries, SQL execution |
+| `oracle` | Read-only SQL on Oracle Database (single `SELECT` / `WITH`, read-only transaction), list tables |
+| `mongodb` | List collections, find, count and aggregate documents — read-only (`$out` / `$merge` refused) |
 | `text_to_sql` | Natural language to SQL, schema introspection |
 | `db_to_rag` | Index database query results into RAG |
 | `data_handler` | Data filtering, aggregation, transformation |
+| `business_intelligence`, `bi_datasets` | Charts, dashboards and datasets |
+| `tabpfn` | Tabular classification and regression (Prior Labs API) |
 
 ### RAG & Knowledge
 | Tool Module | Functions |
 |-------------|-----------|
 | `rag` | Create, list, search, delete knowledge bases |
 | `memory` | Save/search user memory, tool usage patterns |
+| `ocr` | Extract text (markdown) from documents and images |
 
 ### Communication
 | Tool Module | Functions |
 |-------------|-----------|
 | `emailing` | Send emails (SMTP) |
-| `marketing` | HubSpot integration, sales leads |
+| `audio` | Speech-to-text, text-to-speech, audio analysis and generation |
 
 ### Utilities
 | Tool Module | Functions |
 |-------------|-----------|
 | `basic` | Read files, data loader, image conversion, bearer tokens |
 | `api_call` | Generic API calls, Thaink² forecast |
+| `python_script` | Run Python in a confined subprocess |
+| `image_generation` | Generate images (multi-provider) |
 | `s3_tools` | Read S3 PDFs, search S3 files |
 | `visualization` | Chart generation, CSV to chart export |
 | `web_search_mcp` | Web search via MCP |
 | `thaink2` | Custom Thaink² RAG tools |
+
+`apowerb tools list` prints the registry of the running install.
 
 ---
 
@@ -496,8 +715,8 @@ only himself — which is what this build already did.
 
 apowerb supports two categories of OAuth:
 
-1. **User Login** — Sign up / log in via OAuth (GitHub, Google, Microsoft, LinkedIn)
-2. **Workspace Integrations** — Connect external services as tools for agents
+1. **User Login** — Sign up / log in via OAuth (GitHub, Google, Microsoft, LinkedIn). Provided by the identity-provider brick.
+2. **Workspace Integrations** — Connect external services as tools for agents. In the core.
 
 #### Connecting a Workspace Integration
 
@@ -741,14 +960,28 @@ Three SSE streaming channels are available:
 
 ---
 
-## Credits and billing
+## Token metering and quotas
 
-Not in this edition. The `user` row carries a credit balance and `transactions` /
-`credit_purchases` exist in the schema, but the packages, the Stripe checkout and the
-crediting logic belong to the **billing brick**. `/api/billing/*` answers `404` here.
+Token metering is in the core. `register_core_usage()` is wired when the app is built,
+**before** `load_overlay()`, and the recorder writes one `llm_usage` row per completed
+model turn. `GET /api/config/default-llm/usage` serves the caller their own gauge.
 
-The `llm_usage` table is declared here, but **nothing in the core writes to it**: the
-metering is the usage brick's job. A core-only install has the table and leaves it empty.
+The cap covers **only the shared `thaink2/default` model**
+(`llm_usage.billed_to_thaink2`): a personal API key is paid for by whoever supplies it, so
+it is never capped. A run over the cap is refused with a `402` before the answer starts,
+never cut mid-stream. `DEFAULT_LLM_MONTHLY_TOKEN_QUOTA` is the per-user allowance for the
+current Europe/Paris calendar month, and `0` means unlimited — the kill-switch to use
+without a redeploy if the guard blocks wrongly. `DEFAULT_LLM_USER_TOKEN_CAP` and
+`DEFAULT_LLM_GLOBAL_TOKEN_CAP` (sliding window of `DEFAULT_LLM_CAP_WINDOW_HOURS`, `0` =
+unlimited) are the fallback cap, per account and for the whole deployment; they apply only
+when no scale is registered on `register_default_llm_cap`, and the core registers one, so
+a standard install is capped by the monthly quota.
+
+Credits and payments are not in this edition. The `user` row carries a credit balance and
+`transactions` / `credit_purchases` exist in the schema, but the packages, the Stripe
+checkout and the crediting logic belong to the **billing brick**, and `/api/billing/*`
+answers `404` here. The per-agent, per-tool and per-user breakdown is the **consumption
+analysis** brick.
 
 ---
 
@@ -816,21 +1049,63 @@ Sessions, events and ADK artifacts live in the tables Google ADK owns (`sessions
 agent.
 
 Some columns here serve bricks rather than the core: `credits`, `stripe_customer_id`,
-`mfa_*` and the `transactions` / `credit_purchases` / `llm_usage` tables are declared so a
-brick can use them, and stay untouched without one.
+`mfa_enabled` and the `transactions` / `credit_purchases` tables are declared so a brick
+can use them, and stay untouched without one. `mfa_required` is set by the core's admin
+panel, and `llm_usage` is written by the core itself (see
+[Token metering and quotas](#token-metering-and-quotas)).
 
 ---
 
 ## Supported Models
 
-Via LiteLLM, all major model providers are supported:
+apowerb calls models through [LiteLLM](https://docs.litellm.ai/docs/providers), so any
+provider LiteLLM supports works: Anthropic, OpenAI, Mistral, Google Gemini, Azure AI
+Foundry, OVHcloud, and more. A model is named with its LiteLLM provider prefix, for
+example `anthropic/<model>`, `openai/<model>`, `mistral/<model>`, `gemini/<model>`,
+`azure_ai/<deployment>`, `ovhcloud/<model>` or `edenai/<provider>/<model>`.
 
-- **Anthropic**: `anthropic/claude-sonnet-4-5-20250929`, `anthropic/claude-3-haiku-20240307`
-- **OpenAI**: `openai/gpt-4o`, `openai/gpt-4`, `openai/gpt-3.5-turbo`
-- **Mistral**: `mistral/mistral-large-latest`
-- **Google**: `gemini/gemini-pro`
-- **OVHcloud**: `ovhcloud/DeepSeek-R1-Distill-Llama-70B`
-- And more...
+### Azure AI Foundry
+
+For a Foundry serverless endpoint, set the model name with the `azure_ai/`
+provider prefix and pass the endpoint settings in `agent_model_params`:
+
+```json
+{
+  "agent_model": "azure_ai/llama-3-3-70b-instruct",
+  "agent_model_params": {
+    "model_api_base": "https://<resource>.models.ai.azure.com",
+    "model_api_key": "<api-key>",
+    "model_api_version": "2025-04-01-preview"
+  }
+}
+```
+
+`model_api_version` is optional and is also accepted as `api_version`.
+For Microsoft Entra ID, resolve a bearer token with `DefaultAzureCredential`
+in the deployment environment and provide that token as `model_api_key`; LiteLLM
+passes it through the same `api_key` argument. Tool schemas and tool calls remain
+enabled through the normal ADK `LiteLlm` path.
+
+### Eden AI
+
+[Eden AI](https://www.edenai.co) is a gateway, so its ids already name the
+downstream provider, as in `anthropic/claude-haiku-5-5` or
+`mistral/ministral-14b-latest`. The `edenai/` prefix keeps that id whole and
+points the call at Eden AI, so no endpoint is needed:
+
+```json
+{
+  "agent_model": "edenai/anthropic/claude-haiku-5-5",
+  "agent_model_params": {
+    "model_api_key": "<eden-ai-api-key>"
+  }
+}
+```
+
+The default endpoint is `https://api.edenai.run/v3`. Set `model_api_base` to
+point somewhere else, for instance `https://api.eu.edenai.run/v3` for the EU
+region. The catalogue is served by `GET https://api.edenai.run/v3/models`, so no
+model list is pinned here.
 
 ---
 
@@ -858,8 +1133,9 @@ ruff format .
 |------|---------|
 | `400` | Bad request — check your request body |
 | `401` | Unauthorized — missing or invalid token |
+| `402` | The monthly token quota on the shared model is exhausted |
 | `403` | Forbidden — you don't own this resource |
-| `404` | Not found — agent, session, or document doesn't exist |
+| `404` | Not found — or a route served by a brick this install does not load |
 | `413` | File too large — max 50 MB per file |
 | `422` | Unprocessable — e.g., query returned no data |
 | `500` | Internal server error |
@@ -873,10 +1149,30 @@ Guides, quickstart and the generated API reference are at
 
 ---
 
+## Contributing
+
+Contributions are welcome. [CONTRIBUTING.md](./CONTRIBUTING.md) covers the
+development setup, the branch and commit conventions this repository actually
+uses, and what makes a pull request reviewable.
+
+Security issues take a different path: see [SECURITY.md](./SECURITY.md), and do
+not open a public issue for one.
+
 ## Support
 
-For questions or contributions, contact the thaink² team.
+Ask on [Discord](https://discord.com/channels/1470717940075597896), or open an
+issue on this repository.
 
 ## License
 
-Proprietary - thaink² 2025
+apowerb is distributed under the [Apache License 2.0](./LICENSE).
+Copyright 2025-2026 thaink².
+
+The commercial bricks listed in
+[Open-source core and commercial bricks](#open-source-core-and-commercial-bricks)
+are distributed separately under commercial terms and are not covered by this
+licence. The token metering and the cap live in this repository, so they are
+covered by it.
+
+"apowerb" and the apowerb logo are trademarks of thaink². The licence covers the
+code, not the marks — see [TRADEMARK.md](./TRADEMARK.md).

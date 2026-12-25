@@ -9,13 +9,17 @@ the DashboardStore protocol — nothing else in the stack changes.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from typing import Protocol
+from typing import Protocol, TypeVar
+
+from sqlalchemy.exc import IntegrityError
 
 from apowerb.bi.dashboards.core import (
     Dashboard,
     DashboardStatus,
     DashboardVisibility,
+    TemplateRef,
 )
 from apowerb.bi.dashboards.schema import (
     AddComponentRequest,
@@ -103,6 +107,62 @@ class SlugConflictError(Exception):
         super().__init__(f"Slug '{slug}' is already in use")
 
 
+class DashboardNameConflictError(Exception):
+    def __init__(self, title: str) -> None:
+        super().__init__(f"A dashboard named '{title}' already exists in this organization.")
+
+
+T = TypeVar("T")
+
+MAX_TITLE_ATTEMPTS = 20
+_MAX_TITLE_LENGTH = 120
+
+
+def _is_name_conflict(exc: Exception) -> bool:
+    return isinstance(exc, DashboardNameConflictError)
+
+
+def numbered_title(title: str, attempt: int) -> str:
+    """``title`` for attempt 1, then ``title (2)``, ``title (3)``... within the title limit."""
+    if attempt <= 1:
+        return title
+    suffix = f" ({attempt})"
+    return title[: _MAX_TITLE_LENGTH - len(suffix)].rstrip() + suffix
+
+
+async def create_with_unique_title(
+    title: str,
+    create: Callable[[str], Awaitable[T]],
+    *,
+    is_duplicate: Callable[[Exception], bool] = _is_name_conflict,
+) -> tuple[T, str]:
+    """Run ``create(candidate)`` with ``title``, then ``title (2)``... while the title is taken.
+
+    Returns the created value and the title it was created under. Any other error
+    propagates; after ``MAX_TITLE_ATTEMPTS`` names, raises ``DashboardNameConflictError``.
+    """
+    for attempt in range(1, MAX_TITLE_ATTEMPTS + 1):
+        candidate = numbered_title(title, attempt)
+        try:
+            return await create(candidate), candidate
+        except Exception as exc:
+            if not is_duplicate(exc):
+                raise
+    raise DashboardNameConflictError(title)
+
+
+def _check_spec(dashboard: Dashboard) -> None:
+    """Refuse a spec v2 dashboard that references unknown sources, measures…"""
+    if dashboard.spec_version < 2:
+        return
+    from apowerb.bi.spec.errors import SpecError
+    from apowerb.bi.spec.validate import validate_spec
+
+    errors = validate_spec(dashboard)
+    if errors:
+        raise SpecError("; ".join(errors), errors=errors)
+
+
 # ---------------------------------------------------------------------------
 # DashboardService
 # ---------------------------------------------------------------------------
@@ -171,6 +231,7 @@ class DashboardService:
         req: DashboardCreateRequest,
         *,
         created_by: str | None = None,
+        template: TemplateRef | None = None,
     ) -> Dashboard:
         if req.slug:
             existing = await self._store.get_by_slug(req.slug)
@@ -186,8 +247,20 @@ class DashboardService:
             permissions=req.permissions,
             created_by=created_by,
             agent_id=req.agent_id,
+            sources=req.sources,
+            filters=req.filters,
+            template=template,
+            locale=req.locale,
         )
-        return await self._store.save(dashboard)
+        _check_spec(dashboard)
+        return await self._save_named(dashboard)
+
+    async def _save_named(self, dashboard: Dashboard) -> Dashboard:
+        """Save; the (name, type, organization, project) unique key becomes a conflict."""
+        try:
+            return await self._store.save(dashboard)
+        except IntegrityError as exc:
+            raise DashboardNameConflictError(dashboard.title) from exc
 
     async def update(self, dashboard_id: str, req: DashboardUpdateRequest) -> Dashboard:
         dashboard = await self._store.get(dashboard_id)
@@ -214,7 +287,7 @@ class DashboardService:
                 updates[field] = val
 
         updated = dashboard.model_copy(update=updates)
-        return await self._store.save(updated)
+        return await self._save_named(updated)
 
     async def publish(self, dashboard_id: str, visibility: DashboardVisibility = DashboardVisibility.PRIVATE) -> Dashboard:
         dashboard = await self.get(dashboard_id)
@@ -225,6 +298,10 @@ class DashboardService:
         dashboard = await self.get(dashboard_id)
         unpublished = dashboard.unpublish()
         return await self._store.save(unpublished)
+
+    async def save(self, dashboard: Dashboard) -> Dashboard:
+        """Persist an already-validated dashboard (spec patches)."""
+        return await self._store.save(dashboard)
 
     async def delete(self, dashboard_id: str) -> None:
         deleted = await self._store.delete(dashboard_id)
@@ -241,6 +318,9 @@ class DashboardService:
         dashboard = await self.get(dashboard_id)
         component = req.component.to_domain()
         updated = dashboard.add_component(component)
+        if component.visual is not None:
+            updated = updated.model_copy(update={"spec_version": max(updated.spec_version, 2)})
+            _check_spec(updated)
         return await self._store.save(updated)
 
     async def remove_component(self, dashboard_id: str, component_id: str) -> Dashboard:

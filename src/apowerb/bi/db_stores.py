@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 from sqlalchemy import select, func, ColumnElement
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
-from apowerb.bi.charts.core import Chart
+from apowerb.bi.charts.core import Chart, ChartOrigin, effective_origin
 from apowerb.bi.dashboards.core import Dashboard
 from apowerb.bi.data._bi_storage import delete_file as delete_s3_file
 from apowerb.models import BIItemStatus, BusinessIntelligence
@@ -130,6 +130,15 @@ class DatabaseChartStore(_BaseBIStore):
 
         # Always save full config to DB
         config_data = json.loads(chart.model_dump_json())
+        if not config_data.get("origin"):
+            # A chart stored before origins existed is classified once, from
+            # what it was before this write, so a rename cannot flip it.
+            before = (row.config or {}) if row else {}
+            config_data["origin"] = effective_origin(
+                before.get("name", chart.name),
+                before.get("title", chart.title),
+                before.get("origin"),
+            ).value
 
         if row:
             # Prevent resurrecting a soft-deleted row
@@ -164,10 +173,27 @@ class DatabaseChartStore(_BaseBIStore):
     async def delete(self, chart_id: str) -> bool:
         return await self._soft_delete(chart_id)
 
+    async def count_by_origin(self) -> dict[ChartOrigin, int]:
+        """Charts made on the BI screen vs. inside a conversation."""
+        q = select(BusinessIntelligence.name, BusinessIntelligence.config).where(
+            *self._base_filters(),
+        )
+        counts = {ChartOrigin.BI: 0, ChartOrigin.CHAT: 0}
+        for name, config in (await self._db.execute(q)).all():
+            config = config or {}
+            counts[effective_origin(name, config.get("title"), config.get("origin"))] += 1
+        return counts
+
 
 # ---------------------------------------------------------------------------
 # Dashboard DB Store
 # ---------------------------------------------------------------------------
+
+
+def _dashboard_from_row(row: BusinessIntelligence) -> Dashboard:
+    """Dashboard from its row; ``created_by`` is the row's ``owner`` column,
+    the canonical owner, not the copy kept in the editable config."""
+    return Dashboard(**{**row.config, "created_by": row.owner})
 
 
 class DatabaseDashboardStore(_BaseBIStore):
@@ -183,7 +209,7 @@ class DatabaseDashboardStore(_BaseBIStore):
             logger.warning("Dashboard row %s has no config", row.id)
             return None
         try:
-            return Dashboard(**row.config)
+            return _dashboard_from_row(row)
         except Exception as e:
             logger.warning("Dashboard row %s has invalid config: %s", row.id, e)
             return None
@@ -200,7 +226,7 @@ class DatabaseDashboardStore(_BaseBIStore):
         row = (await self._db.execute(q)).scalars().first()
         if row and row.config:
             try:
-                return Dashboard(**row.config)
+                return _dashboard_from_row(row)
             except Exception as e:
                 logger.warning("Dashboard row %s (slug match) has invalid config: %s", row.id, e)
 
@@ -213,7 +239,7 @@ class DatabaseDashboardStore(_BaseBIStore):
                 title_slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
                 if title_slug == slug:
                     try:
-                        return Dashboard(**r.config)
+                        return _dashboard_from_row(r)
                     except Exception as e:
                         logger.warning("Dashboard row %s (title-slug match) has invalid config: %s", r.id, e)
 
@@ -224,7 +250,7 @@ class DatabaseDashboardStore(_BaseBIStore):
             row = (await self._db.execute(q_id)).scalars().first()
             if row and row.config:
                 try:
-                    return Dashboard(**row.config)
+                    return _dashboard_from_row(row)
                 except Exception as e:
                     logger.warning("Dashboard row %s (uuid fallback) has invalid config: %s", row.id, e)
 
@@ -264,7 +290,7 @@ class DatabaseDashboardStore(_BaseBIStore):
                 logger.warning("Dashboard row %s has no config, skipping", r.id)
                 continue
             try:
-                dashboards.append(Dashboard(**r.config))
+                dashboards.append(_dashboard_from_row(r))
             except Exception as e:
                 logger.warning("Dashboard row %s has invalid config, skipping: %s", r.id, e)
         return dashboards, total
@@ -308,7 +334,12 @@ class DatabaseDashboardStore(_BaseBIStore):
                 status="active",
             )
             self._db.add(row)
-        await self._db.commit()
+        try:
+            await self._db.commit()
+        except IntegrityError:
+            # Name taken: leave the session usable for the caller's next attempt.
+            await self._db.rollback()
+            raise
         return dashboard
 
     async def delete(self, dashboard_id: str) -> bool:

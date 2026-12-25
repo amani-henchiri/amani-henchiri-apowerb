@@ -9,10 +9,29 @@ import json
 import os
 
 from apowerb.configs.th2logger import setup_logging
+from apowerb.helpers.ownership import email_is_admin
 from apowerb.helpers.encryptor import decrypt_value_in_dict
 
 
 logger = setup_logging(__name__)
+
+_STDIO_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def stdio_transport_enabled() -> bool:
+    """Whether this deployment allows the ``stdio`` MCP transport.
+
+    ``stdio`` makes the server spawn a local subprocess from an
+    agent-supplied ``command``/``args``/``env``. On a shared, multi-tenant
+    deployment that lets any authenticated user run code on the host, so the
+    transport is opt-in and off by default. A single-tenant / self-hosted
+    operator who wants local MCP servers sets ``MCP_STDIO_ENABLED=1``. Read
+    from the environment at call time so the scheduler and other background
+    paths -- which have no request context -- see the same policy as the API.
+    """
+    import os
+
+    return os.getenv("MCP_STDIO_ENABLED", "").strip().lower() in _STDIO_TRUTHY
 
 
 def _patch_toolbox_tool_get_declaration() -> None:
@@ -196,7 +215,9 @@ def build_mcp_instruction_preamble(mcp_servers_raw) -> str:
     return "\n".join(lines)
 
 
-def load_mcp_servers(mcp_servers_raw, tools_funcs: list) -> None:
+def load_mcp_servers(
+    mcp_servers_raw, tools_funcs: list, *, owner_id: str | None = None
+) -> None:
     """Parse the agent's ``mcp_servers`` config and append McpToolsets to ``tools_funcs``.
 
     Mutates ``tools_funcs`` in-place to match the legacy behaviour of
@@ -245,13 +266,32 @@ def load_mcp_servers(mcp_servers_raw, tools_funcs: list) -> None:
                     if toolset_name:
                         kwargs["toolset_name"] = toolset_name
                     tools_funcs.append(ToolboxToolset(**kwargs))
+                    _parsed_url = urlparse(mcp_url)
                     logger.info(
                         f"[TO_AGENT] Added MCP toolbox-db '{mcp_name}' "
-                        f"({mcp_url}, toolset={toolset_name or 'all'})"
+                        f"({_parsed_url.scheme}://{_parsed_url.netloc}, "
+                        f"toolset={toolset_name or 'all'})"
                     )
                     continue
 
                 if transport == "stdio":
+                    if not stdio_transport_enabled():
+                        logger.warning(
+                            "[TO_AGENT] MCP server '%s': stdio transport is "
+                            "disabled (set MCP_STDIO_ENABLED=1 to opt in) -- "
+                            "skipping",
+                            mcp_name,
+                        )
+                        continue
+                    if not email_is_admin(owner_id):
+                        logger.error(
+                            "[TO_AGENT] MCP server '%s': stdio transport is "
+                            "restricted to administrators; owner '%s' is not an "
+                            "administrator -- skipping",
+                            mcp_name,
+                            owner_id,
+                        )
+                        continue
                     # Stdio transport: local command (e.g. npx, uvx, python)
                     mcp_command = mcp_cfg.get("command", "")
                     mcp_args = mcp_cfg.get("args", [])
@@ -298,9 +338,6 @@ def load_mcp_servers(mcp_servers_raw, tools_funcs: list) -> None:
                         separator = "&" if "?" in mcp_url else "?"
                         query_string = urlencode(mcp_params)
                         mcp_url = f"{mcp_url}{separator}{query_string}"
-                    logger.info(
-                        f"[TO_AGENT] MCP SSE DEBUG: url={mcp_url!r}, headers={mcp_headers!r}"
-                    )
                     mcp_toolset = McpToolset(
                         connection_params=SseConnectionParams(
                             url=mcp_url,
@@ -342,8 +379,11 @@ def load_mcp_servers(mcp_servers_raw, tools_funcs: list) -> None:
                         f"[TO_AGENT] Added MCP server '{mcp_name}' ({_parsed_url.scheme}://{_parsed_url.netloc})"
                     )
             except Exception as e:
+                # Only the exception type: its message can echo the connection
+                # parameters (URL with decrypted params, auth headers).
                 logger.error(
-                    f"[TO_AGENT] Failed to load MCP server '{mcp_cfg.get('name', '?')}': {e}"
+                    f"[TO_AGENT] Failed to load MCP server '{mcp_cfg.get('name', '?')}': "
+                    f"{type(e).__name__}"
                 )
     except (json.JSONDecodeError, TypeError) as e:
         logger.error(f"[TO_AGENT] Error parsing MCP servers config: {e}")

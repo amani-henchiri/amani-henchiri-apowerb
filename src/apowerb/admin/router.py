@@ -9,15 +9,17 @@ group holds no data of its own beyond its memberships.
 from __future__ import annotations
 
 from apowerb.configs.settings import get_settings
+from apowerb.core.extensions.registry import registry as _registry
+from apowerb.core.usage_quota import month_start, next_reset
 from apowerb.helpers.database import get_db
 from apowerb.helpers.security import get_password_hash
-from apowerb.models import User, UserRole
+from apowerb.models import LlmUsage, User, UserRole
 from apowerb.users import schemas as user_schemas
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apowerb.admin.guard import (
@@ -67,6 +69,11 @@ class UserOut(BaseModel):
     agents: int = 0
     llm_calls: int = 0
     tokens: int = 0
+    # Tokens that count toward the current monthly quota: billed to the shared
+    # model since the later of the month start and the last reset. The same
+    # figure as the user's gauge, unlike `tokens` which sums the whole history.
+    quota_tokens: int = 0
+    token_usage_reset_at: datetime | None = None
     email_verified: bool = True
     mfa_enabled: bool = False
     # An administrator demanded a second factor. Distinct from
@@ -234,6 +241,21 @@ async def platform_metrics(
     session_params: dict[str, object] = dict(params)
     session_params["since"] = since.replace(tzinfo=None)
 
+    # ADK owns `sessions` and creates it lazily, inside `prepare_tables()`,
+    # right before its first database operation -- that is, on the first
+    # conversation. No `ensure_*` of ours declares it. A database that has
+    # never held a conversation therefore has no `sessions` table at all,
+    # and the dashboard is the first screen an administrator opens on a
+    # fresh install: it has to answer zero, not 500.
+    #
+    # Asked once, up front, rather than caught per query: a failed statement
+    # aborts the surrounding transaction, so a `try` around the session
+    # counts would take every panel after it down as well.
+    has_sessions = (await db.execute(
+        text("SELECT to_regclass(:qualified_name)"),
+        {"qualified_name": f"{schema}.sessions"},
+    )).scalar() is not None
+
     totals_row = (await db.execute(text(
         f"SELECT count(*), coalesce(sum(total_tokens),0), "
         f"       count(DISTINCT owner_id), "
@@ -253,10 +275,12 @@ async def platform_metrics(
 
     # ADK sessions key their owner as `user_id`, which holds the email.
     session_clause = "" if emails is None else " AND user_id = ANY(:emails)"
-    sessions_total = (await db.execute(text(
-        f"SELECT count(*) FROM {schema}.sessions "
-        f"WHERE create_time >= :since{session_clause}"
-    ), session_params)).scalar() or 0
+    sessions_total = 0
+    if has_sessions:
+        sessions_total = (await db.execute(text(
+            f"SELECT count(*) FROM {schema}.sessions "
+            f"WHERE create_time >= :since{session_clause}"
+        ), session_params)).scalar() or 0
 
     never_used = (await db.execute(text(
         f'SELECT count(*) FROM {schema}."user" u '
@@ -273,13 +297,15 @@ async def platform_metrics(
             "GROUP BY d ORDER BY d"
         ), params)).all()
     }
-    sessions_by_day = {
-        str(day): int(n or 0)
-        for day, n in (await db.execute(text(
-            f"SELECT date(create_time) AS d, count(*) FROM {schema}.sessions "
-            f"WHERE create_time >= :since{session_clause} GROUP BY d ORDER BY d"
-        ), session_params)).all()
-    }
+    sessions_by_day: dict[str, int] = {}
+    if has_sessions:
+        sessions_by_day = {
+            str(day): int(n or 0)
+            for day, n in (await db.execute(text(
+                f"SELECT date(create_time) AS d, count(*) FROM {schema}.sessions "
+                f"WHERE create_time >= :since{session_clause} GROUP BY d ORDER BY d"
+            ), session_params)).all()
+        }
 
     # Every day in the window, including the empty ones: a line drawn only
     # through the days that have data hides how quiet the others were.
@@ -329,6 +355,35 @@ async def platform_metrics(
 # --------------------------------------------------------------------------
 
 
+async def _quota_tokens_by_email(
+    db: AsyncSession, email: str | None = None
+) -> dict[str, int]:
+    """Tokens counted toward the monthly quota, per owner, in one query.
+
+    Same window as the user's gauge: from the later of the month start and the
+    account's last reset, up to the next month. Done as a join so each row is
+    compared with its own account's cut-off.
+    """
+    now = datetime.now(timezone.utc)
+    query = (
+        select(LlmUsage.owner_id, func.sum(LlmUsage.total_tokens))
+        .join(User, User.email == LlmUsage.owner_id)
+        .where(
+            LlmUsage.billed_to_thaink2.is_(True),
+            LlmUsage.created_at >= month_start(now),
+            LlmUsage.created_at < next_reset(now),
+            or_(
+                User.token_usage_reset_at.is_(None),
+                LlmUsage.created_at >= User.token_usage_reset_at,
+            ),
+        )
+        .group_by(LlmUsage.owner_id)
+    )
+    if email is not None:
+        query = query.where(LlmUsage.owner_id == email)
+    return {owner: int(total or 0) for owner, total in (await db.execute(query)).all()}
+
+
 @router.get("/users", response_model=list[UserOut])
 async def list_users(
     db: AsyncSession = Depends(get_db),
@@ -342,7 +397,7 @@ async def list_users(
     query = select(
         User.user_id, User.email, User.first_name, User.last_name, User.role,
         User.plan, User.created_at, User.email_verified, User.mfa_enabled,
-        User.mfa_required,
+        User.mfa_required, User.token_usage_reset_at,
         User.onboarding_completed, User.google_id, User.microsoft_id,
         User.github_id, User.linkedin_id,
     )
@@ -390,6 +445,8 @@ async def list_users(
         ))).all()
     }
 
+    quota_by_email = await _quota_tokens_by_email(db)
+
     def sign_in_of(row) -> str:
         for provider, value in (
             ("google", row.google_id), ("microsoft", row.microsoft_id),
@@ -415,6 +472,8 @@ async def list_users(
             agents=agents_by_email.get(r.email, 0),
             llm_calls=calls,
             tokens=tokens,
+            quota_tokens=quota_by_email.get(r.email, 0),
+            token_usage_reset_at=r.token_usage_reset_at,
             email_verified=bool(r.email_verified),
             mfa_enabled=bool(r.mfa_enabled),
             mfa_required=bool(r.mfa_required),
@@ -913,6 +972,57 @@ async def force_relogin(
     return UserOut(**identity)
 
 
+@router.post("/users/{user_id}/reset-token-usage", response_model=UserOut)
+async def reset_token_usage(
+    user_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: user_schemas.User = Depends(require_admin),
+):
+    """Put this account's shared-model token counter back to zero.
+
+    Writes a cut-off, deletes nothing: `llm_usage` stays the consumption
+    history, and the `tokens` column of this panel keeps summing it. The
+    monthly quota, the user's gauge and the sliding cap all count from the
+    cut-off onwards. The deployment-wide cap is not reset.
+    """
+    await _assert_may_act_on(db, _, user_id)
+    row = (await db.execute(select(User).where(User.user_id == user_id))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such user.")
+
+    identity = {
+        "user_id": row.user_id,
+        "email": row.email,
+        "first_name": row.first_name,
+        "last_name": row.last_name,
+        "role": row.role.value if hasattr(row.role, "value") else str(row.role),
+    }
+
+    reset_at = datetime.now(timezone.utc)
+    tokens_before = (await _quota_tokens_by_email(db, row.email)).get(row.email, 0)
+    # Same transaction as the update: no reset without its trace, no trace
+    # for a reset that did not happen.
+    await db.execute(
+        text(
+            f"INSERT INTO {_schema()}.admin_token_reset "
+            "(user_id, target_email, admin_email, reset_at, tokens_before) "
+            "VALUES (:user_id, :target, :admin, :reset_at, :tokens_before)"
+        ),
+        {
+            "user_id": user_id,
+            "target": row.email,
+            "admin": _.email,
+            "reset_at": reset_at,
+            "tokens_before": tokens_before,
+        },
+    )
+    await db.execute(
+        update(User).where(User.user_id == user_id).values(token_usage_reset_at=reset_at)
+    )
+    await db.commit()
+    return UserOut(**identity, token_usage_reset_at=reset_at, quota_tokens=0)
+
+
 class MfaDemand(BaseModel):
     required: bool
 
@@ -931,11 +1041,17 @@ async def set_mfa_required(
     administrator knows is not a second factor. What an administrator can
     do is refuse them the product until they have one, which is what this
     sets. The core lets them reach the enrolment routes and nothing else.
+
+    Those routes come with the MFA brick. Without it they answer 404, so the
+    demand could never be met and the account would be locked out: it is
+    refused instead. Stopping a demand stays possible either way.
     """
     await _assert_may_act_on(db, _, user_id)
     row = (await db.execute(select(User).where(User.user_id == user_id))).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such user.")
+    if payload.required and _registry.second_factor() is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="mfa_not_available")
 
     identity = {
         "user_id": row.user_id,

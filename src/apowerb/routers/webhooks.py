@@ -21,9 +21,17 @@ from datetime import datetime, timedelta, timezone
 from logging import getLogger
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from fastapi.responses import FileResponse
-from pathlib import Path as _Path
 
 from apowerb.storage.filename import sanitize_filename
 from apowerb.storage.webhook_attachments import resolve_attachment_path
@@ -32,11 +40,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from apowerb.auth.dependencies import get_current_user
 from apowerb.configs.settings import get_settings
-from apowerb.helpers.database import get_db, sessionmanager
+from apowerb.helpers.database import get_db
 from apowerb.helpers.emails import get_domain_from_email
 from apowerb.integrations.gmail_webhook import GmailWebhookService
 from apowerb.integrations.outlook_webhook import OutlookWebhookService
-from apowerb.models import Integration, User, WebhookLog, WebhookSubscription
+from apowerb.models import (
+    WEBHOOK_CONSUMER_AGENT,
+    Integration,
+    User,
+    WebhookLog,
+    WebhookSubscription,
+)
 from apowerb.routers.webhook_handlers import NOTIFICATION_HANDLERS
 from apowerb.schema.webhook_schema import (
     WebhookSubscriptionCreate,
@@ -64,15 +78,14 @@ def _subscription_to_response(sub: WebhookSubscription) -> WebhookSubscriptionRe
         subscription_id=sub.subscription_id,
         resource=sub.resource,
         change_type=sub.change_type,
+        consumer=sub.consumer,
         agent_id=sub.agent_id,
         agent_message_template=sub.agent_message_template,
         status=sub.status,
         expiration_datetime=(
             sub.expiration_datetime.isoformat() if sub.expiration_datetime else None
         ),
-        created_at=(
-            sub.created_at.isoformat() if sub.created_at else None
-        ),
+        created_at=(sub.created_at.isoformat() if sub.created_at else None),
     )
 
 
@@ -241,11 +254,11 @@ async def _create_gmail_subscription(
 
     # 2. Get fresh access token
     try:
-        access_token = await GmailWebhookService.get_access_token_for_user(
-            db, user_id
-        )
+        access_token = await GmailWebhookService.get_access_token_for_user(db, user_id)
     except (RuntimeError, httpx.HTTPError) as exc:
-        logger.error("[GMAIL WEBHOOK] Token refresh failed for user_id=%s: %s", user_id, exc)
+        logger.error(
+            "[GMAIL WEBHOOK] Token refresh failed for user_id=%s: %s", user_id, exc
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
@@ -266,7 +279,11 @@ async def _create_gmail_subscription(
 
     # resource for Gmail = label name (e.g. "INBOX", "SENT")
     # "ALL" means watch all labels → pass empty list to Gmail API
-    label_ids = [] if body.resource == "ALL" else ([body.resource] if body.resource else ["INBOX"])
+    label_ids = (
+        []
+        if body.resource == "ALL"
+        else ([body.resource] if body.resource else ["INBOX"])
+    )
 
     # 4. Register watch with Gmail API
     try:
@@ -287,13 +304,9 @@ async def _create_gmail_subscription(
     exp_ms = watch_result.get("expiration")
     if exp_ms:
         try:
-            expiration_dt = datetime.fromtimestamp(
-                int(exp_ms) / 1000, tz=timezone.utc
-            )
+            expiration_dt = datetime.fromtimestamp(int(exp_ms) / 1000, tz=timezone.utc)
         except (ValueError, TypeError, OSError):
-            logger.warning(
-                "[GMAIL WEBHOOK] Could not parse expiration: %s", exp_ms
-            )
+            logger.warning("[GMAIL WEBHOOK] Could not parse expiration: %s", exp_ms)
 
     # 6. Generate a unique subscription_id (Gmail watch doesn't return one)
     gmail_subscription_id = f"gmail-watch-{uuid.uuid4().hex[:16]}"
@@ -350,10 +363,15 @@ async def list_subscriptions(
     db: AsyncSession = Depends(get_db),
     current_user: user_schemas.User = Depends(get_current_user),
 ) -> WebhookSubscriptionList:
-    """Return all webhook subscriptions owned by the current user."""
+    """Return the agent webhook subscriptions owned by the current user.
+
+    The owner's workflow subscription (``consumer = 'workflow'``) is managed by the
+    system (``core/workflow_mail_subscriptions.py``) and is not listed here.
+    """
     result = await db.execute(
         select(WebhookSubscription).where(
             WebhookSubscription.user_id == current_user.user_id,
+            WebhookSubscription.consumer == WEBHOOK_CONSUMER_AGENT,
         )
     )
     subscriptions = result.scalars().all()
@@ -381,6 +399,8 @@ async def delete_subscription(
     result = await db.execute(
         select(WebhookSubscription).where(
             WebhookSubscription.id == subscription_db_id,
+            # The workflow subscription is system-managed (see list_subscriptions).
+            WebhookSubscription.consumer == WEBHOOK_CONSUMER_AGENT,
         )
     )
     subscription = result.scalar_one_or_none()
@@ -433,6 +453,19 @@ async def delete_subscription(
     sub_provider = subscription.provider
     sub_external_id = subscription.subscription_id
 
+    # Detach the child webhook_logs first, in the same transaction: the
+    # execution history outlives its subscription (incident 2026-11-09, the
+    # 11 179 logs of a client were deleted with one subscription row). The
+    # model declares ON DELETE SET NULL, but an instance whose FK predates it
+    # may still have CASCADE (history lost) or no action (ForeignKeyViolation
+    # at commit -> HTTP 500, roadmap#105). Detaching explicitly is independent
+    # of the live constraint. Bulk UPDATE, no row is loaded.
+    await db.execute(
+        update(WebhookLog)
+        .where(WebhookLog.subscription_id == subscription_db_id)
+        .values(subscription_id=None)
+    )
+
     # Delete from database
     await db.delete(subscription)
     await db.commit()
@@ -459,11 +492,15 @@ async def update_subscription(
     db: AsyncSession = Depends(get_db),
     current_user: user_schemas.User = Depends(get_current_user),
 ) -> WebhookSubscriptionResponse:
-    """Update a webhook subscription (agent, template, change_type)."""
+    """Update an agent webhook subscription (agent, template, change_type).
+
+    The workflow subscription is system-managed: not found here, like in the list.
+    """
     result = await db.execute(
         select(WebhookSubscription).where(
             WebhookSubscription.id == subscription_db_id,
             WebhookSubscription.user_id == current_user.user_id,
+            WebhookSubscription.consumer == WEBHOOK_CONSUMER_AGENT,
         )
     )
     subscription = result.scalar_one_or_none()
@@ -558,24 +595,27 @@ async def renew_subscription(
             access_token, graph_sub_id
         )
     except LookupError:
-        # 404 — subscription no longer exists on Microsoft Graph; clean up.
+        # 404 — subscription no longer exists on Microsoft Graph. Keep the
+        # row (marked expired) instead of deleting it: webhook_logs cascades
+        # on webhook_subscriptions, so a delete wipes the agent's whole
+        # execution history (live incident 2026-11-09).
         logger.warning(
             "[WEBHOOK] Subscription db_id=%s (graph_id=%s) not found on "
-            "Microsoft Graph — deleting local record.",
+            "Microsoft Graph — marking it expired, history kept.",
             subscription_db_id,
             graph_sub_id,
         )
         await db.execute(
-            delete(WebhookSubscription).where(
-                WebhookSubscription.id == subscription_db_id
-            )
+            update(WebhookSubscription)
+            .where(WebhookSubscription.id == subscription_db_id)
+            .values(status="expired")
         )
         await db.commit()
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
             detail=(
                 "The webhook subscription no longer exists on Microsoft Graph "
-                "and has been deleted. Please create a new one."
+                "and has been marked expired. Please create a new one."
             ),
         )
     except (RuntimeError, httpx.HTTPError) as exc:
@@ -636,9 +676,7 @@ async def _renew_gmail_subscription(
     sub_resource = subscription.resource
 
     try:
-        access_token = await GmailWebhookService.get_access_token_for_user(
-            db, user_id
-        )
+        access_token = await GmailWebhookService.get_access_token_for_user(db, user_id)
     except (RuntimeError, httpx.HTTPError) as exc:
         logger.error("[GMAIL WEBHOOK] Token refresh failed for renew: %s", exc)
         raise HTTPException(
@@ -650,7 +688,9 @@ async def _renew_gmail_subscription(
         f"projects/{settings.gmail_pubsub_project_id}"
         f"/topics/{settings.gmail_pubsub_topic}"
     )
-    label_ids = [] if sub_resource == "ALL" else ([sub_resource] if sub_resource else ["INBOX"])
+    label_ids = (
+        [] if sub_resource == "ALL" else ([sub_resource] if sub_resource else ["INBOX"])
+    )
 
     try:
         watch_result = await GmailWebhookService.watch_mailbox(
@@ -702,7 +742,6 @@ async def _renew_gmail_subscription(
     return response
 
 
-
 # ---------------------------------------------------------------------------
 # 5. POST /api/webhooks/{service}/notifications -- Unified dispatch
 # ---------------------------------------------------------------------------
@@ -747,9 +786,7 @@ async def receive_notification(
 # Statuses a caller may filter on. Anything else is rejected rather than
 # silently returning everything -- a filter that quietly does nothing is worse
 # than one that errors, because the operator trusts the empty-looking result.
-_LOG_STATUSES = frozenset(
-    {"pending", "in_progress", "success", "error", "retrying"}
-)
+_LOG_STATUSES = frozenset({"pending", "in_progress", "success", "error", "retrying"})
 
 # "failed" is what an operator looks for, and it spans two stored states.
 _STATUS_GROUPS = {"failed": ("error", "retrying")}
@@ -950,6 +987,7 @@ async def list_webhook_logs(
             {
                 "id": log.id,
                 "subscription_id": log.subscription_id,
+                "consumer": log.consumer,
                 "agent_id": log.agent_id,
                 "trigger_event": log.trigger_event,
                 "email_subject": log.email_subject,
@@ -966,7 +1004,7 @@ async def list_webhook_logs(
                 "attachments": log.attachments or [],
             }
             for log in logs
-        ]
+        ],
     }
 
 
@@ -975,7 +1013,9 @@ async def list_webhook_logs(
 # ---------------------------------------------------------------------------
 
 
-async def _load_log_for_read(db: AsyncSession, log_id: int, current_user) -> WebhookLog | None:
+async def _load_log_for_read(
+    db: AsyncSession, log_id: int, current_user
+) -> WebhookLog | None:
     """Load a webhook log the caller is allowed to READ (detail + attachments).
 
     Read access is granted to the log's owner OR to any user in the same
@@ -1029,6 +1069,7 @@ async def get_webhook_log_by_id(
         "log": {
             "id": log.id,
             "subscription_id": log.subscription_id,
+            "consumer": log.consumer,
             "agent_id": log.agent_id,
             "trigger_event": log.trigger_event,
             "email_subject": log.email_subject,
@@ -1042,7 +1083,6 @@ async def get_webhook_log_by_id(
             "attachments": log.attachments or [],
         }
     }
-
 
 
 # ---------------------------------------------------------------------------
@@ -1130,7 +1170,11 @@ async def get_webhook_log_attachment(
         raise HTTPException(status_code=404, detail="attachment file missing")
 
     mime = att.get("content_type") or "application/octet-stream"
-    disposition = "inline" if (mime.startswith("application/pdf") or mime.startswith("image/")) else "attachment"
+    disposition = (
+        "inline"
+        if (mime.startswith("application/pdf") or mime.startswith("image/"))
+        else "attachment"
+    )
 
     return FileResponse(
         path=str(path),

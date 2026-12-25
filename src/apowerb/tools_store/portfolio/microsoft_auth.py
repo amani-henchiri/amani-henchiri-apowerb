@@ -13,6 +13,7 @@ Typical usage inside a tool module::
     headers = microsoft_auth_headers("TEAMS", scope="offline_access Chat.Read")
 """
 
+import hashlib
 import os
 import time
 from logging import getLogger
@@ -47,14 +48,38 @@ _CACHE_TTL_SECONDS = 50 * 60  # Microsoft tokens last ~60 min; refresh at 50
 _token_cache: dict[tuple[str, str], dict] = {}
 
 
+def _env_token_fingerprint(service_env_prefix: str) -> str:
+    """Short fingerprint of the env-provided refresh token, or "" when unset.
+
+    Env-first callers (SHAREPOINT, and ONEDRIVE under ``env_scope``) take the
+    refresh token from a process-global the caller sets deliberately, while the
+    invoker ``ContextVar`` may be unset or constant across different users — a
+    background trigger poller enters ``env_scope`` per user without binding the
+    invoker. Folding the token's fingerprint into the cache key keeps those
+    callers isolated by the token itself, so one user's access token is never
+    served to another (incident 2026-07-03). Self-resolving callers (Outlook,
+    Teams) normally leave the env var unset -> "" -> key unchanged.
+    """
+    env_key = _ENV_PREFIX_TO_REFRESH_KEY.get(
+        service_env_prefix, f"{service_env_prefix}_REFRESH_TOKEN"
+    )
+    tok = os.getenv(env_key)
+    if not tok:
+        return ""
+    return hashlib.sha256(tok.encode()).hexdigest()[:16]
+
+
 def _invoker_cache_key(service_env_prefix: str) -> tuple[str, str]:
     """Cache key scoping the access token to the current invoker.
 
     Uses the resolved invoker identity (falls back to ``AGENT_OWNER`` / "" for
-    background runs) so two users on the same worker never share an entry.
+    background runs) so two users on the same worker never share an entry. For
+    env-first callers the env token's fingerprint is folded in as well, so two
+    users sharing an unset/constant invoker under ``env_scope`` stay isolated.
     """
     from apowerb.core.invocation_context import resolve_integration_user
-    return (service_env_prefix, resolve_integration_user(prefer_invoker=True) or "")
+    invoker = resolve_integration_user(prefer_invoker=True) or ""
+    return (service_env_prefix, f"{invoker}:{_env_token_fingerprint(service_env_prefix)}")
 
 
 def clear_integration_cache() -> None:
@@ -83,9 +108,10 @@ _ENV_PREFIX_TO_REFRESH_KEY: dict[str, str] = {
 # Services whose token is ALWAYS the invoker's own personal resource, resolved
 # from the DB and never trusted from a process-global env var — a concurrent
 # caller (e.g. a mass campaign under ``env_scope``) could poison that global and
-# make us cross tenants (incident 2026-07-03). Other Microsoft services (Teams)
-# stay env-first for backward-compat with their own owner-scoped loaders.
-_SELF_RESOLVE_PREFIXES = frozenset({"OUTLOOK"})
+# make us cross tenants (incident 2026-07-03). The remaining prefixes
+# (e.g. SHAREPOINT) stay env-first: they have no self-resolving loader and
+# depend on an env_scope caller setting the token deliberately.
+_SELF_RESOLVE_PREFIXES = frozenset({"OUTLOOK", "TEAMS"})
 
 
 def _db_refresh_token(service_env_prefix: str) -> str | None:
@@ -137,9 +163,11 @@ def _resolve_refresh_token(service_env_prefix: str) -> str | None:
       (legacy single-account deploys). We deliberately do NOT trust the env var
       over the DB, so a concurrent caller that poisons the global (a mass
       campaign under ``env_scope``) can never make us send from their mailbox.
-    * Other services (``TEAMS`` …): resolved env-first, because their own
-      owner-scoped loaders / ``env_scope`` callers set the env var deliberately
-      and expect us to honour it. Their pre-existing behaviour is untouched.
+    * ``TEAMS`` is also the invoker's own resource, so it self-resolves the
+      same way (DB first, env only as a last-resort legacy fallback).
+    * Remaining services (``SHAREPOINT``): resolved env-first, because their
+      ``env_scope`` callers set the env var deliberately and expect us to
+      honour it. Their pre-existing behaviour is untouched.
     """
     env_key = _ENV_PREFIX_TO_REFRESH_KEY.get(
         service_env_prefix, f"{service_env_prefix}_REFRESH_TOKEN"
@@ -315,7 +343,10 @@ def get_microsoft_access_token(
     # Cache the freshly-exchanged access token under the invoker key so the
     # next call on this process is a warm hit (no DB, no HTTP) — and so a
     # failed persist above cannot immediately strand us on a dead token.
-    _token_cache[cache_key] = {
+    # Recompute the key AFTER the env rotation above: for env-first callers the
+    # fingerprint now reflects the rotated token, so the next call in the same
+    # env_scope is a warm hit. Mirrors the old onedrive_core re-keying.
+    _token_cache[_invoker_cache_key(service_env_prefix)] = {
         "access_token": access_token,
         "expires_at": now + _CACHE_TTL_SECONDS,
     }

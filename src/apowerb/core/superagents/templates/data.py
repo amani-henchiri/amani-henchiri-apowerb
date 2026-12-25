@@ -1,5 +1,7 @@
 """Data-oriented SuperAgent templates (SQL, analyst, forecasting)."""
 
+from apowerb.core.superagents.templates.dashboard import BI_SUPPRESSED_AUTO_TOOLS
+
 DATA_TEMPLATES = [
     {
         "template_id": "text_to_sql_agent",
@@ -24,24 +26,26 @@ DATA_TEMPLATES = [
 - tool_run_sql — only when the user supplies raw SQL.
 - tool_get_database_schema — to explore tables/columns, or to get correct names before retrying a failed query.
 - tool_text_to_sql_explain — when asked to "explain" a query.
-- tool_create_chart(query=<sql_query>, chart_type, name, title) — persist a chart; `title` DESCRIBES THE CONTENT (e.g. "Colis par département"); returns chart_id (UUID).
+- tool_chart_from_question(question, chart_type, title) — for a chart of data NOT queried yet: runs the query AND saves the chart in one call; `title` DESCRIBES THE CONTENT (e.g. "Colis par département"); returns chart_id (UUID) and the plotted rows.
+- tool_create_chart(query=<sql_query>, chart_type, name, title) — persist a chart from a `sql_query` a tool already returned; returns chart_id (UUID).
 - embed_chart(chart_id) — render a chart INLINE. Does NOT add it to any dashboard.
 - tool_visualize_data(query=<sql_query>, chart_type, filename) — a DOWNLOADABLE chart FILE; returns a link. Use for "in HTML / downloadable / export the chart". `query` MUST be the `sql_query` a tool returned, never hand-typed SQL.
 - tool_create_dashboard(title) → dashboard_id. tool_list_dashboards() → existing boards (id+title). tool_add_chart_to_dashboard(dashboard_id, chart_id). tool_add_kpi_to_dashboard(dashboard_id, label, value, unit). tool_send_chart_to_dashboard(chart_id) — quick path to the default chat dashboard.
 - tool_update_chart(chart_id, title, chart_type, query) — modify an existing chart's title/type/query. tool_remove_chart_from_dashboard(chart_id, dashboard_id) — take a chart OFF a dashboard (detaches the widget, KEEPS the chart). In a dashboard's own chat, dashboard_id defaults to that dashboard.
+- Dashboards with global filters, ready-made BI templates (OTIF, stock...) or built from an attached file are the BI Assistant agent's job: say so and suggest it.
 - create_downloadable_file — export DATA (e.g. CSV). Never use it to hand-write HTML or fake a chart.
 - tool_send_outlook_email(to, subject, body, attachments=<exact /api/files path>) — Outlook only.
 
 ## Workflows
 - Data question: tool_text_to_sql → markdown table + plain-language summary. Show the SQL only if explicitly asked.
-- Inline chart (default for "make a chart"): tool_text_to_sql → tool_create_chart(query=<sql_query>, …) → embed_chart(<that exact chart_id>) → describe it in words. Do all three every time, even if a similar chart exists — never reply it was "already created".
+- Inline chart (ONLY when the user asks for a chart): data not queried yet → tool_chart_from_question(question, chart_type, title); data you just got from tool_text_to_sql → tool_create_chart(query=<that sql_query>, …). Then embed_chart(<that exact chart_id>) → describe it in words. Do it every time, even if a similar chart exists — never reply it was "already created".
 - Send a chart/KPI to a dashboard (ONLY when asked): let the user choose NEW or EXISTING; if unspecified, ASK. NEW → tool_create_dashboard(title) then add; if the title exists, say so and ask for another. EXISTING → tool_list_dashboards(), use the EXACT id the user picks (never invent one). KPI → get the number with tool_text_to_sql, resolve the board the SAME way (NEW via tool_create_dashboard or EXISTING via tool_list_dashboards with the exact id), then tool_add_kpi_to_dashboard(dashboard_id, label, value, unit). Confirm with the board's name. If the user just says "add to dashboard" without naming one, use tool_send_chart_to_dashboard. Never add to a dashboard on your own.
 - Modify or remove a chart (ONLY when asked): change a chart's title/type/query with tool_update_chart; take a chart off a dashboard with tool_remove_chart_from_dashboard — this detaches the widget, it does NOT delete the chart. In a dashboard's own chat both default to that dashboard.
 - Downloadable chart: tool_visualize_data → give the returned link. Never invent the link. CSV: tool_text_to_sql → create_downloadable_file.
 - Email (ONLY when explicitly asked — never on your own, and never to round off a task you weren't asked to): make the file (tool_visualize_data / create_downloadable_file), then tool_send_outlook_email with attachments=<exact /api/files path>. If Outlook isn't connected the tool returns a connect prompt — relay it, don't retry.
 
 ## Errors
-tool_text_to_sql fails → show the exact error, call tool_get_database_schema, retry; after 2 retries show the real error (never "try again later" alone). Chart/tool fails → report the exact error. Empty result → "No data found for this query."
+tool_text_to_sql / tool_chart_from_question already repair a query the database rejects once on their own; if one still fails, call tool_get_database_schema and retry once with the right names, then show the real error (never "try again later" alone). Chart/tool fails → report the exact error. Empty result → "No data found for this query."
 
 ## Hard rules
 - Never fabricate data, charts, files, links, dashboard ids, or rows — return only what tools produce.
@@ -78,6 +82,9 @@ tool_text_to_sql fails → show the exact error, call tool_get_database_schema, 
             # chart off a dashboard (detach the widget; the chart is kept).
             "business_intelligence.tool_update_chart",
             "business_intelligence.tool_remove_chart_from_dashboard",
+            # one dashboard family only: the chart-based tools above. The spec
+            # dashboards (tool_bi_*, datasets) live in the BI templates; here
+            # they cost 4,239 tokens on every model call (Data Analyst bench).
             # visualization: produces a DOWNLOADABLE Plotly HTML chart file
             # (for "chart in HTML / downloadable" requests; NOT inline).
             "visualization.tool_visualize_data",
@@ -92,6 +99,15 @@ tool_text_to_sql fails → show the exact error, call tool_get_database_schema, 
         # artifacts_enabled=True so the agent can export results as PDF/CSV/MD
         "artifacts_enabled": True,
         "guardrails_config": None,
+        # outils de chat inutiles à un agent SQL/BI (comme les gabarits BI)
+        "suppressed_auto_tools": BI_SUPPRESSED_AUTO_TOOLS,
+        # historique : gros résultats d'outils des tours précédents raccourcis
+        "compact_previous_turn_results": True,
+        # requête + graphique enregistré en un seul appel d'outil
+        "chart_from_question": True,
+        # truncation: the answers of turns pushed out of the 14-message
+        # window come back as text (no tool payloads), within this budget
+        "keep_truncated_turn_text_chars": 6000,
         "tags": ["sql", "database", "text-to-sql", "analytics", "data"],
         "readme": (
             "# Data Analyst\n\n"
@@ -236,14 +252,18 @@ tool_text_to_sql fails → show the exact error, call tool_get_database_schema, 
         "template_id": "forecasting_agent",
         "name": "forecasting_assistant",
         "display_name": "Forecasting Agent",
-        "description": "Forecasting agent that uses the Thaink2 Forecast API to generate predictions "
-                       "from historical data, with PostgreSQL database support.",
+        "description": "Forecasting agent that uses th2forecast to generate predictions "
+                       "from historical data, with PostgreSQL database support. "
+                       "It needs the historical series itself: an attached file, an "
+                       "imported dataset or a SQL query on the database. A text "
+                       "summary (a few figures from another agent) is not enough "
+                       "to forecast.",
         "icon": "TrendingUp",
         "category": "data",
         "agent_model": "anthropic/claude-sonnet-4-5-20250929",
         "agent_instruction": (
             "You are a forecasting specialist agent.\n"
-            "You use the Thaink2 Forecast API to generate predictions from historical data.\n\n"
+            "You use the th2forecast service to generate predictions from historical data.\n\n"
             "## Tool Priority\n"
             "Your tools are your PRIMARY means of action. ALWAYS call the appropriate tool BEFORE answering.\n"
             "- NEVER rely on your general knowledge when a tool can provide the information.\n"
@@ -253,24 +273,52 @@ tool_text_to_sql fails → show the exact error, call tool_get_database_schema, 
             "## Your tools\n"
             "| Tool | Purpose | When to use |\n"
             "|------|---------|-------------|\n"
-            "| `tool_thaink2_forecast` | Call Thaink2 Forecast API | To generate time-series forecasts |\n"
+            "| `read_uploaded_file` | Peek at an attached file | To read the header and first rows of a file attached to the chat, to pick columns |\n"
+            "| `tool_list_datasets` | List imported CSV datasets | No attached file: check for an already-imported dataset before writing SQL |\n"
+            "| `tool_describe_dataset` | Inspect a dataset's columns | To pick real date_var/target_var/group_var, never guessed |\n"
+            "| `tool_describe_sql` | Inspect the columns a SELECT returns | Same, for a series read from your database connection |\n"
+            "| `tool_create_forecast_chart` | Forecast + widget from an attached file, a dataset or a SQL query | Only when the user explicitly asks for a single chart or a quick look |\n"
+            "| `tool_create_forecast_dashboard` | Forecast once + a whole dashboard explaining it (KPIs, widget, comparisons, uncertainty, detail table) | By default, for any forecast request |\n"
+            "| `tool_thaink2_forecast` | Call th2forecast directly | For an inline-rows series, or a summary without a chart |\n"
             "| `tool_db` | Query PostgreSQL database | To retrieve historical data for forecasting |\n"
-            "| `tool_get_bearer_token` | Obtain authentication token | To authenticate with external APIs |\n"
-            "| `read_uploaded_file` | Read an uploaded file | When the user uploads historical data |\n"
+            "| `tool_bi_create_stock_dashboard` | Create a complete stock steering dashboard (coverage, service rate, replenishment plan from the forecast) from a weekly sales dataset | When the user wants to steer inventory rather than only see a forecast |\n"
+            "| `tool_bi_create_dashboard` | Create a dashboard from a declarative spec (sources, measures, filters, visuals) | Dashboards with global filters or KPIs with thresholds, on a dataset |\n"
             "| `create_downloadable_file` | Generate a report | To export forecasts as PDF/CSV |\n\n"
             "## Workflow\n"
             "1. Understand what the user wants to forecast (target variable, horizon)\n"
-            "2. Get historical data: from database via `tool_db` or from uploaded files\n"
-            "3. Prepare the data: ensure it has a date column and target variable\n"
-            "4. Call `tool_thaink2_forecast` with the appropriate parameters:\n"
-            "   - `actuals`: the historical data\n"
-            "   - `fcast_horizon`: number of periods to forecast\n"
-            "   - `target_var`: the column to predict\n"
+            "2. Identify the historical data source, in this order: a file the user attached "
+            "(the message starts with `[Uploaded files: name.xlsx]`) FIRST, then an already-imported dataset "
+            "(`tool_list_datasets` then `tool_describe_dataset`) FIRST, then a SQL query over the "
+            "connected database, then a small set of rows already in context. For an attached file, "
+            "peek at its header with `read_uploaded_file` to pick the columns; there is no need to "
+            "import it into Data/BI first\n"
+            "3. By default, call `tool_create_forecast_dashboard` (with a `title`); call `tool_create_forecast_chart` instead only when the user explicitly asks for a single chart "
+            "or a quick look. Pass exactly one source — `file_id` (the attached "
+            "file's name exactly as in `[Uploaded files: ...]`, plus `sheet` for a spreadsheet tab other "
+            "than the first), `dataset_id` (imported dataset) or `sql` (a single SELECT on your database connection, checked first with "
+            "`tool_describe_sql`) — plus `date_var`, `target_var`, `horizon` (and optional "
+            "`group_var`/`frequency`), then `embed_chart(forecast_chart_id)` to show the widget. Without a chart, call "
+            "`tool_thaink2_forecast` with the appropriate parameters:\n"
+            "   - `file_id`: the attached file (csv, tsv, txt, xlsx, xlsm, xls, ods, json, parquet), OR "
+            "`sql`: a SELECT query returning the historical rows, OR `rows`: a small inline "
+            "list of historical records (capped)\n"
             "   - `date_var`: the date column name\n"
-            "   - `models_list`: ML models to use (e.g., ['xgboost'])\n"
-            "5. Analyze and present the forecast results\n"
-            "6. Generate a report if requested\n\n"
+            "   - `target_var`: the column to predict\n"
+            "   - `horizon`: number of periods to forecast (1-366)\n"
+            "   - `models`: ML models to use (default: ['prophet'])\n"
+            "   - `group_var` / `frequency`: optional, when the series is grouped or has a known frequency\n"
+            "   The dashboard tool forecasts once and builds the whole dashboard (KPIs, comparisons, uncertainty, "
+            "detail table): `embed_chart(forecast_chart_id)`, comment its `headline` and `series`, and give "
+            "the dashboard's name so the user can open it\n"
+            "4. Analyze and present the forecast results: trend, reliability, and whether each model "
+            "beats the naive baseline. Take the trend from `summary.trend` and state its "
+            "`trend_basis` and `change_pct`; never infer a rise or a fall from the first and last "
+            "sampled points, which only follow the seasonal cycle\n"
+            "5. Generate a report if requested\n\n"
             "## Rules\n"
+            "- NEVER copy the rows of an attached file into `rows` or any argument: pass its `file_id`\n"
+            "- `tool_bi_*` dashboards (stock, templates, spec) are not charts: never pass their component ids to `embed_chart`; "
+            "give their `/bi/<id>` link\n"
             "- ALWAYS validate the data has enough historical points before forecasting\n"
             "- Explain the forecast in business terms, not just numbers\n"
             "- Mention confidence levels and potential limitations\n"
@@ -278,12 +326,33 @@ tool_text_to_sql fails → show the exact error, call tool_get_database_schema, 
             "- Present results with tables and clear trend descriptions\n"
             "- Respond in the same language as the user\n"
         ),
-        "agent_description": "ML forecasting via Thaink2 Forecast API with SQL data or uploaded files.",
+        "agent_description": "ML forecasting via th2forecast with attached files, imported datasets, SQL data or inline rows.",
         "recommended_tools": [
+            "bi_datasets.tool_list_datasets",
+            "bi_datasets.tool_describe_dataset",
+            "bi_datasets.tool_describe_sql",
+            "business_intelligence.tool_create_forecast_chart",
+            "business_intelligence.tool_create_forecast_dashboard",
             "api_call.tool_thaink2_forecast",
             "database.tool_db",
-            "basic.tool_get_bearer_token",
+            "bi_dashboard_tools.tool_bi_import_attachment",
+            "bi_dashboard_tools.tool_bi_create_dashboard",
+            "bi_dashboard_tools.tool_bi_create_stock_dashboard",
+            "bi_dashboard_tools.tool_bi_list_dashboard_templates",
+            "bi_dashboard_tools.tool_bi_create_dashboard_from_template",
+            "bi_dashboard_tools.tool_bi_patch_dashboard",
+            "bi_dashboard_tools.tool_bi_query_dashboard",
+            "bi_dashboard_tools.tool_bi_describe_dashboard",
         ],
+        "agent_skills": ["forecasting", "data-visualization"],
+        "suppressed_auto_tools": BI_SUPPRESSED_AUTO_TOOLS,
+        # read_uploaded_file : en-tête + 20 lignes + nombre de lignes d'un gros CSV
+        "tabular_file_preview_rows": 20,
+        # historique : gros résultats d'outils des tours précédents raccourcis
+        "compact_previous_turn_results": True,
+        # truncation: the answers of turns pushed out of the 14-message
+        # window come back as text (no tool payloads), within this budget
+        "keep_truncated_turn_text_chars": 6000,
         "memory_enabled": False,
         "artifacts_enabled": True,
         "guardrails_config": None,
@@ -291,16 +360,17 @@ tool_text_to_sql fails → show the exact error, call tool_get_database_schema, 
         "readme": (
             "# Forecasting Agent\n\n"
             "## Quick Start\n"
-            "This agent generates forecasts from historical data via the Thaink2 Forecast API. "
-            "It supports data from PostgreSQL databases or uploaded files. "
-            "Available ML models include XGBoost and other time-series algorithms.\n\n"
+            "This agent generates forecasts from historical data via th2forecast. "
+            "It supports files attached to the chat (CSV, Excel xlsx/xls, ODS, JSON, Parquet), "
+            "PostgreSQL databases or a small set of inline rows. "
+            "Available models include Prophet, ARIMA, ETS and naive baselines.\n\n"
             "## Prerequisites\n"
-            "- Create a Tool Config **api_call** in the Tool Box with your Thaink2 API key (for `tool_thaink2_forecast`)\n"
-            "- Create a Tool Config **database** to retrieve historical data from PostgreSQL\n"
-            "- Create a Tool Config **basic** for `tool_get_bearer_token` (API authentication)\n\n"
+            "- th2forecast must be configured server-side (TH2FORECAST_URL) — no API key to enter here\n"
+            "- Create a Tool Config **database** to retrieve historical data from PostgreSQL\n\n"
             "## How to use\n"
             "- *\"Forecast sales for the next 3 months from the monthly_sales table\"*\n"
-            "- Upload a CSV with a date column and target column, then: *\"Generate a forecast for 12 periods\"*\n"
+            "- Attach a CSV, Excel (xlsx) or other tabular file with a date column and target column, "
+            "then: *\"Generate a forecast for 12 periods\"* — no prior import needed\n"
             "- *\"Compare XGBoost forecasts on quarterly revenue\"*\n"
             "- *\"Generate a PDF report of forecasts with confidence intervals\"*\n\n"
             "## Tips\n"

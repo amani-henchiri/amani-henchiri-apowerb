@@ -1,13 +1,26 @@
 """Chat action-card tools.
 
 Each function in this module is an ADK tool the agent can call to push an
-interactive card into the chat UI. The return dicts follow the contract in
-``scratchpad/action-cards-contract.md``:
+interactive card into the chat UI.
 
-- ``_action_card: True``           — flag the frontend intercepts
-- ``kind: "<kind>"``                — routing key for the React card
-- ``status: "<kind>_pending"``      — lifecycle state before user responds
-- plus all the tool arguments recopied verbatim
+The card is built by the frontend from the tool CALL's arguments
+(``useChat.js``, ``onToolCall`` → ``data: {...toolCall.args}``, in both the
+commercial and the OSS UI) — never from what the tool returns (roadmap#79).
+
+A card that waits for the user ends the run (``_request_pause`` sets
+``skip_summarization``) and returns ``None``. With ``skip_summarization``, ADK
+appends ``json.dumps(<tool result>)`` to the response event as a TEXT part
+(``google/adk/flows/llm_flows/functions.py``, ``__build_response_event``), and
+the UI renders every text part in the message: any returned dict showed up as
+JSON under the card, in ``.md`` exports and on public ``/share`` snapshots.
+ADK skips that text part only for a ``None`` result. The model is not called
+again in that run, so it has nothing to read anyway.
+
+``embed_chart`` does not pause: the model is called again, so it gets a short
+acknowledgement that carries none of the card's content.
+
+Validation errors still return ``{"status": "error", "message": ...}`` so the
+model knows why the call was refused and can retry.
 
 The ADK LLM layer uses these docstrings to describe the tools to the model,
 so keep ``Args``/``Returns`` sections descriptive and current.
@@ -108,6 +121,12 @@ Rules:
 - Include a ``placeholder`` that makes the free-text fallback obvious.
 - For a single yes/no confirmation, prefer ``confirm_destructive`` (or plain
   text) — chips are for real choices between multiple alternatives.
+"""
+
+# Only for an agent built while ``AGENT_DASHBOARD_ID`` is set, the condition
+# under which ``tool_get_dashboard_data`` and the chart tools it names are
+# injected: elsewhere it named five tools the agent did not have, on every call.
+DASHBOARD_CONTEXT_INSTRUCTION = """
 
 ## Dashboard context — read before answering
 
@@ -141,7 +160,7 @@ def request_user_input(
     choices: list[str] | None = None,
     placeholder: str | None = None,
     tool_context=None,
-) -> dict:
+) -> dict | None:
     """Ask the user for a single piece of input via an interactive card.
 
     Use this when the agent needs a specific answer to continue (name,
@@ -160,8 +179,9 @@ def request_user_input(
         placeholder: Optional placeholder text for free-form inputs.
 
     Returns:
-        dict payload describing the card. If ``input_type`` is invalid,
-        returns ``{"status": "error", "message": ...}`` instead.
+        None once the card is displayed; the run then waits for the user.
+        If ``input_type`` is invalid, returns
+        ``{"status": "error", "message": ...}`` instead.
     """
     if input_type not in VALID_USER_INPUT_TYPES:
         return {
@@ -172,15 +192,7 @@ def request_user_input(
             ),
         }
     _request_pause(tool_context)
-    return {
-        "_action_card": True,
-        "kind": "user_input",
-        "status": "user_input_pending",
-        "question": question,
-        "input_type": input_type,
-        "choices": choices,
-        "placeholder": placeholder,
-    }
+    return None
 
 
 def confirm_destructive(
@@ -188,7 +200,7 @@ def confirm_destructive(
     impact: str,
     item: str | None = None,
     tool_context=None,
-) -> dict:
+) -> dict | None:
     """Ask the user to confirm a destructive or irreversible action.
 
     Use this before deleting data, sending emails on the user's behalf,
@@ -200,17 +212,11 @@ def confirm_destructive(
         item: Optional label of the specific item at stake.
 
     Returns:
-        dict payload describing the confirmation card.
+        None once the card is displayed; the run then waits for the user.
+        Do not repeat the card in your reply.
     """
     _request_pause(tool_context)
-    return {
-        "_action_card": True,
-        "kind": "confirm_destructive",
-        "status": "confirm_destructive_pending",
-        "action": action,
-        "impact": impact,
-        "item": item,
-    }
+    return None
 
 
 def request_payment(
@@ -219,7 +225,7 @@ def request_payment(
     reason: str,
     checkout_url: str | None = None,
     tool_context=None,
-) -> dict:
+) -> dict | None:
     """Request a payment from the user through a payment card.
 
     Args:
@@ -229,18 +235,11 @@ def request_payment(
         checkout_url: Optional hosted checkout link to redirect to.
 
     Returns:
-        dict payload describing the payment card.
+        None once the card is displayed; the run then waits for the user.
+        Do not repeat the card in your reply.
     """
     _request_pause(tool_context)
-    return {
-        "_action_card": True,
-        "kind": "payment",
-        "status": "payment_pending",
-        "amount": amount,
-        "currency": currency,
-        "reason": reason,
-        "checkout_url": checkout_url,
-    }
+    return None
 
 
 def schedule_followup(
@@ -248,7 +247,7 @@ def schedule_followup(
     recap: str,
     calendar_link: str | None = None,
     tool_context=None,
-) -> dict:
+) -> dict | None:
     """Propose a follow-up at a given time with a short recap.
 
     Args:
@@ -257,17 +256,11 @@ def schedule_followup(
         calendar_link: Optional link to the calendar event.
 
     Returns:
-        dict payload describing the follow-up card.
+        None once the card is displayed; the run then waits for the user.
+        Do not repeat the card in your reply.
     """
     _request_pause(tool_context)
-    return {
-        "_action_card": True,
-        "kind": "followup",
-        "status": "followup_pending",
-        "when_iso": when_iso,
-        "recap": recap,
-        "calendar_link": calendar_link,
-    }
+    return None
 
 
 def propose_artifact_edit(
@@ -275,7 +268,7 @@ def propose_artifact_edit(
     diff: str,
     summary: str | None = None,
     tool_context=None,
-) -> dict:
+) -> dict | None:
     """Propose an edit to a file as a reviewable diff card.
 
     Args:
@@ -284,17 +277,11 @@ def propose_artifact_edit(
         summary: Optional human-readable summary of the edit.
 
     Returns:
-        dict payload describing the artifact-edit card.
+        None once the card is displayed; the run then waits for the user.
+        Do not repeat the card in your reply.
     """
     _request_pause(tool_context)
-    return {
-        "_action_card": True,
-        "kind": "artifact_edit",
-        "status": "artifact_edit_pending",
-        "filename": filename,
-        "diff": diff,
-        "summary": summary,
-    }
+    return None
 
 
 def request_file_from_user(
@@ -302,7 +289,7 @@ def request_file_from_user(
     accept: str | None = None,
     max_size_mb: int | None = None,
     tool_context=None,
-) -> dict:
+) -> dict | None:
     """Ask the user to upload a file through a file-drop card.
 
     Args:
@@ -312,17 +299,11 @@ def request_file_from_user(
         max_size_mb: Optional maximum file size in megabytes.
 
     Returns:
-        dict payload describing the file-request card.
+        None once the card is displayed; the run then waits for the user.
+        Do not repeat the card in your reply.
     """
     _request_pause(tool_context)
-    return {
-        "_action_card": True,
-        "kind": "file_request",
-        "status": "file_request_pending",
-        "purpose": purpose,
-        "accept": accept,
-        "max_size_mb": max_size_mb,
-    }
+    return None
 
 
 def propose_agent_upgrade(
@@ -331,7 +312,7 @@ def propose_agent_upgrade(
     skill_id: str | None = None,
     tool_name: str | None = None,
     tool_context=None,
-) -> dict:
+) -> dict | None:
     """Propose to enable a new capability (skill or tool) on this agent.
 
     Use when the user's request requires a capability the agent currently
@@ -341,32 +322,39 @@ def propose_agent_upgrade(
         capability: Short description of the new capability.
         reason: Why this capability is needed for the task.
         skill_id: Optional identifier of the skill to enable.
-        tool_name: Optional name of the tool to enable.
+        tool_name: Optional exact catalogue name of the tool to enable, as
+            returned by ``find_tools`` (e.g. "google_gmail.tool_gmail_list_emails").
+            On approval the tool is added to this agent.
 
     Returns:
-        dict payload describing the upgrade card.
+        None once the card is displayed; the run then waits for the user.
+        Do not repeat the card in your reply. An error when ``tool_name`` is
+        not a catalogue tool that can be added from the chat: call
+        ``find_tools`` and use the exact ``tool_name`` it returns.
     """
+    if tool_name:
+        from apowerb.core.agent_helpers.tool_catalog import addable_tool
+
+        ok, reason = addable_tool(tool_name)
+        if not ok:
+            return {"status": "error", "message": reason}
     _request_pause(tool_context)
-    return {
-        "_action_card": True,
-        "kind": "agent_upgrade",
-        "status": "agent_upgrade_pending",
-        "capability": capability,
-        "reason": reason,
-        "skill_id": skill_id,
-        "tool_name": tool_name,
-    }
+    return None
 
 
 def embed_chart(chart_id: str, title: str | None = None) -> dict:
     """Embed an existing BI chart in the conversation.
 
     Args:
-        chart_id: Identifier of the chart to render.
+        chart_id: The ``chart_id`` returned by ``tool_create_chart``. The ``id``
+            of a dashboard component (``components[].id`` in the result of the
+            ``tool_bi_*`` dashboard tools) is not a chart and cannot be embedded:
+            link the dashboard (``/bi/<id>``) instead.
         title: Optional override title displayed above the chart.
 
     Returns:
-        dict payload describing the chart-embed card.
+        a short acknowledgement that the card is displayed. It does
+        not echo the card: do not repeat the card in your reply.
     """
     # Charts are NOT auto-added to a dashboard anymore — the user decides to send
     # a chart to the BI dashboard (the card's "send" button, or by asking the
@@ -378,12 +366,13 @@ def embed_chart(chart_id: str, title: str | None = None) -> dict:
     # 404s in the UI. Refuse with a clear error so the agent retries with the
     # right id. Only refuse on a definite 'missing' — a DB glitch ('unknown')
     # fails open so a real chart is never blocked.
-    resolved_title = None
+    # The card fetches the chart's own title by chart_id (ChartEmbedCard.jsx);
+    # only the existence check is needed here.
     try:
         from apowerb.tools_store.portfolio.business_intelligence import (
             resolve_chart_for_embed,
         )
-        state, resolved_title = resolve_chart_for_embed(chart_id)
+        state, _ = resolve_chart_for_embed(chart_id)
         if state == "missing":
             return {
                 "success": False,
@@ -391,28 +380,25 @@ def embed_chart(chart_id: str, title: str | None = None) -> dict:
                     f"No chart with id '{chart_id}' exists. Use the EXACT chart_id "
                     "returned by tool_create_chart (do not invent one); if you have "
                     "not created it yet, call tool_create_chart first, then embed "
-                    "the chart_id it returns."
+                    "the chart_id it returns. The component ids of a tool_bi_* dashboard "
+                    "are not charts: give that dashboard's /bi/<id> link instead. "
+                    "If you already gave that link, it is enough: do not apologize, do "
+                    "not repeat your summary, keep writing in the language of the user."
                 ),
             }
     except Exception:  # pragma: no cover - never block embedding
-        resolved_title = None
-
-    # Resolve the chart's content title so the card shows what the chart is about
-    # (e.g. "Colis par département") instead of "Chart #<uuid>".
-    if not title:
-        title = resolved_title
+        pass
 
     return {
-        "_action_card": True,
+        "status": "displayed",
         "kind": "chart_embed",
-        "status": "chart_embed_pending",
-        "chart_id": chart_id,
-        "title": title,
-        "dashboard_id": None,
+        "note": "The chart is shown in the conversation. Do not repeat it in your reply.",
     }
 
 
-def request_location(reason: str, precision: str | None = None, tool_context=None) -> dict:
+def request_location(
+    reason: str, precision: str | None = None, tool_context=None
+) -> dict | None:
     """Ask the user to share their location via an interactive card.
 
     Args:
@@ -421,13 +407,8 @@ def request_location(reason: str, precision: str | None = None, tool_context=Non
             ``fine``.
 
     Returns:
-        dict payload describing the location-request card.
+        None once the card is displayed; the run then waits for the user.
+        Do not repeat the card in your reply.
     """
     _request_pause(tool_context)
-    return {
-        "_action_card": True,
-        "kind": "location_request",
-        "status": "location_request_pending",
-        "reason": reason,
-        "precision": precision,
-    }
+    return None

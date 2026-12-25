@@ -1,6 +1,6 @@
 """Tests for the ``apowerb agents`` CLI.
 
-Live regression 2026-05-12 on SCEI_PROD: ``agents list`` crashed with
+Live regression 2026-05-12 on a client's production server: ``agents list`` crashed with
 ``psycopg2.ProgrammingError: can't adapt type 'AgentStore'`` because
 the CLI was passing the *store instance* into ``fetch_agents()`` which
 expected a ``user_id`` string. These tests guard against that pattern
@@ -10,6 +10,7 @@ coming back, and exercise the new ``--owner`` flag.
 from __future__ import annotations
 
 import inspect
+import json
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +18,13 @@ from typer.testing import CliRunner
 
 from apowerb.cli.agents import app
 from apowerb.core.agent_main import fetch_agents
+
+
+@pytest.fixture(autouse=True)
+def configured(monkeypatch):
+    """These tests mock the database; skip the configuration check (roadmap#44),
+    covered in test_cli_runtime_config.py."""
+    monkeypatch.setattr("apowerb.cli.agents.require_runtime_config", lambda: None)
 
 
 # ---------------------------------------------------------------------------
@@ -63,11 +71,11 @@ def fake_agents():
     return [
         {
             "agent_id": 6,
-            "agent_name": "scei_ar_assistant",
-            "owner_id": "com@scei88.fr",
+            "agent_name": "demo_client_assistant",
+            "owner_id": "ops@acme.example",
             "agent_model": "anthropic/claude-sonnet-4-5-20250929",
-            "superagent_template_id": "scei_ar_assistant",
-            "agent_description": "SCEI ARs Assistant",
+            "superagent_template_id": "demo_client_assistant",
+            "agent_description": "Client ARs Assistant",
         },
         {
             "agent_id": 7,
@@ -99,10 +107,10 @@ class TestCliAgentsList:
         runner = CliRunner()
         with patch("apowerb.cli.agents.fetch_agents", return_value=fake_agents[:1]) as mock_fetch, \
              patch("apowerb.cli.agents.get_agent_store"):
-            result = runner.invoke(app, ["list", "--owner", "com@scei88.fr"])
+            result = runner.invoke(app, ["list", "--owner", "ops@acme.example"])
         assert result.exit_code == 0, result.output
-        mock_fetch.assert_called_once_with(user_id="com@scei88.fr")
-        assert "com@scei88.fr" in result.output
+        mock_fetch.assert_called_once_with(user_id="ops@acme.example")
+        assert "ops@acme.example" in result.output
 
     def test_list_prints_real_field_names_not_stale_aliases(self, fake_agents):
         """The previous CLI printed ``agent.get('id', 'N/A')`` /
@@ -117,8 +125,8 @@ class TestCliAgentsList:
         out = result.output
         # If the aliases regressed, every line would print N/A.
         # Asserting on the real values catches that.
-        assert "6" in out and "scei_ar_assistant" in out
-        assert "com@scei88.fr" in out
+        assert "6" in out and "demo_client_assistant" in out
+        assert "ops@acme.example" in out
         assert "anthropic/claude-sonnet-4-5-20250929" in out
         # Owner header line must be present (it is the new info this PR adds)
         assert "Owner:" in out
@@ -153,3 +161,46 @@ class TestCliAgentsList:
             f"string (the owner email) or None (admin mode), never an "
             f"AgentStore instance or any other object"
         )
+
+
+class TestCliAgentsListJson:
+    def test_json_flag_prints_valid_json(self, fake_agents):
+        runner = CliRunner()
+        with patch("apowerb.cli.agents.fetch_agents", return_value=fake_agents), \
+             patch("apowerb.cli.agents.get_agent_store"):
+            result = runner.invoke(app, ["list", "--json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert isinstance(data, list)
+        assert len(data) == 2
+
+    def test_json_flag_contains_correct_fields(self, fake_agents):
+        runner = CliRunner()
+        with patch("apowerb.cli.agents.fetch_agents", return_value=fake_agents), \
+             patch("apowerb.cli.agents.get_agent_store"):
+            result = runner.invoke(app, ["list", "--json"])
+        data = json.loads(result.output)
+        first = data[0]
+        assert "agent_id" in first
+        assert "agent_name" in first
+        assert "owner_id" in first
+        assert "agent_model" in first
+        assert "superagent_template_id" in first
+        assert "agent_description" in first
+
+    def test_json_flag_empty_returns_empty_list(self):
+        runner = CliRunner()
+        with patch("apowerb.cli.agents.fetch_agents", return_value=[]), \
+             patch("apowerb.cli.agents.get_agent_store"):
+            result = runner.invoke(app, ["list", "--json"])
+        assert result.exit_code == 0
+        assert result.output.strip() == "[]"
+
+    def test_without_json_flag_output_unchanged(self, fake_agents):
+        runner = CliRunner()
+        with patch("apowerb.cli.agents.fetch_agents", return_value=fake_agents), \
+             patch("apowerb.cli.agents.get_agent_store"):
+            result = runner.invoke(app, ["list"])
+        assert result.exit_code == 0
+        assert "ID:" in result.output
+        assert "[" not in result.output

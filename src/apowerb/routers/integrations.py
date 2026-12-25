@@ -1,3 +1,5 @@
+"""Integrations router — OAuth connect, callback and disconnect for GitHub, Microsoft and Google under ``/integrations``."""
+
 from apowerb.core.setup_status import require_configured
 from logging import getLogger
 
@@ -19,6 +21,7 @@ from apowerb.integrations.microsoft import (
 )
 from apowerb.integrations.google import GoogleIntegrationService, GOOGLE_SERVICES
 from apowerb.integrations import odoo as odoo_integration
+from apowerb.integrations import teams as teams_integration
 
 logger = getLogger(__name__)
 
@@ -61,11 +64,32 @@ def _reset_onedrive_module_state() -> None:
     re-fetches tokens from the DB. Called on both disconnect and reconnect."""
     try:
         import os
-        import apowerb.tools_store.portfolio.onedrive as od
-        od._integration_loaded = False
         import apowerb.tools_store.portfolio.microsoft_auth as ma
         ma._token_cache.clear()
         os.environ.pop("ONEDRIVE_REFRESH_TOKEN", None)
+    except Exception:
+        pass  # Never block the main action
+
+
+def _reset_teams_module_state() -> None:
+    """Clear the invoker-scoped Teams access-token cache and any process-global
+    refresh token so the next tool call re-resolves from the DB. Called on both
+    disconnect and reconnect."""
+    try:
+        import os
+        import apowerb.tools_store.portfolio.microsoft_auth as ma
+        ma._token_cache.clear()
+        os.environ.pop("TEAMS_REFRESH_TOKEN", None)
+    except Exception:
+        pass  # Never block the main action
+
+
+def _reset_odoo_module_state() -> None:
+    """Clear the in-memory Odoo creds cache so the next tool call re-fetches
+    from the DB. Called on both disconnect and reconnect."""
+    try:
+        import apowerb.tools_store.portfolio.odoo as odoo_tool
+        odoo_tool.reset_odoo_creds_cache()
     except Exception:
         pass  # Never block the main action
 
@@ -198,6 +222,12 @@ class OdooConnectRequest(BaseModel):
     api_key:  str
 
 
+class TeamsWebhookRequest(BaseModel):
+    """Payload the frontend PUTs to register a Teams incoming webhook."""
+
+    url: str
+
+
 # ---------------------------------------------------------------------------
 # GitHub endpoints
 # ---------------------------------------------------------------------------
@@ -276,6 +306,7 @@ async def github_callback(
         github_data=github_user,
         access_token=access_token,
         scopes=scopes,
+        refresh_token=token_data.get("refresh_token"),
     )
 
     return {
@@ -390,6 +421,8 @@ async def microsoft_service_callback(
         _reset_outlook_module_state()
     elif service == "onedrive":
         _reset_onedrive_module_state()
+    elif service == "teams":
+        _reset_teams_module_state()
 
     return {
         "success":  True,
@@ -801,6 +834,10 @@ async def odoo_connect(
         uid=uid,
     )
 
+    # Reconnect/update: drop any cached creds so the next tool call re-fetches
+    # the row just saved instead of serving the previous ones.
+    _reset_odoo_module_state()
+
     return {
         "success":  True,
         "provider": odoo_integration.ODOO_PROVIDER,
@@ -808,6 +845,60 @@ async def odoo_connect(
         "uid":      uid,
         "meta":     integration.meta,
     }
+
+
+# ---------------------------------------------------------------------------
+# Microsoft Teams — webhook entrant (non-OAuth : une URL, chiffrée au repos)
+#
+# Placé AVANT la route générique ``DELETE /{provider}`` plus bas : Starlette
+# matche les routes dans l'ordre d'ajout, et ``/teams-webhook`` doit gagner
+# sur le paramètre de chemin ``{provider}`` qui l'engloutirait sinon.
+# ---------------------------------------------------------------------------
+
+
+@router.put("/teams-webhook")
+async def put_teams_webhook(
+    payload: TeamsWebhookRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Enregistre (ou remplace) le webhook Teams de l'utilisateur courant.
+
+    L'URL est validée (https, hôte en liste blanche, pas de cible interne)
+    puis chiffrée avant stockage ; jamais renvoyée par cette route ni par
+    aucune autre — voir GET ci-dessous.
+    """
+    try:
+        await teams_integration.save_teams_webhook(
+            db, current_user.user_id, payload.url
+        )
+    except teams_integration.TeamsWebhookRefused as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from None
+    return {"configured": True}
+
+
+@router.get("/teams-webhook")
+async def get_teams_webhook(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Indique si un webhook Teams est configuré, sans jamais renvoyer l'URL."""
+    configured = await teams_integration.is_teams_webhook_configured(
+        db, current_user.user_id
+    )
+    return {"configured": configured}
+
+
+@router.delete("/teams-webhook")
+async def delete_teams_webhook_route(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Supprime le webhook Teams de l'utilisateur courant (idempotent)."""
+    await teams_integration.delete_teams_webhook(db, current_user.user_id)
+    return {"configured": False}
 
 
 # ---------------------------------------------------------------------------
@@ -887,6 +978,10 @@ async def disconnect_integration(
         _reset_outlook_module_state()
     elif provider_lower == "microsoft_onedrive":
         _reset_onedrive_module_state()
+    elif provider_lower == "microsoft_teams":
+        _reset_teams_module_state()
+    elif provider_lower == "odoo":
+        _reset_odoo_module_state()
     else:
         # Handles all Google services via the dispatch map.
         reset_fn = _GOOGLE_RESET_HANDLERS.get(provider_lower)

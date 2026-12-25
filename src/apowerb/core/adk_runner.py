@@ -9,6 +9,7 @@ import json
 from logging import getLogger
 
 from apowerb.configs.settings import get_settings
+from apowerb.core.provider_errors import chat_message, provider_error_code_from_text
 from apowerb.helpers.error_responses import safe_error_message
 
 logger = getLogger(__name__)
@@ -61,6 +62,34 @@ def _upstream_error_event(status: int, body: str) -> str:
     lost_session = status == 404 and "session not found" in body.lower()
     message = _SESSION_LOST_MESSAGE if lost_session else _UPSTREAM_ERROR_MESSAGE
     return _error_event(message, status=status, code=status)
+
+
+def _name_provider_refusals(chunk: str) -> str:
+    """Replace a model refusal forwarded by ADK with its category (roadmap 37).
+
+    ADK writes the provider's text into the stream (``data: {"error":
+    "litellm.AuthenticationError: ... set ANTHROPIC_API_KEY ..."}``): the user
+    saw that verbatim. The event keeps its shape, with the chat's wording and a
+    ``code``; the provider text goes to the log only. An event split across two
+    chunks does not parse and is forwarded as before.
+    """
+    if '"error"' not in chunk:
+        return chunk
+    lines = chunk.split("\n")
+    for i, line in enumerate(lines):
+        if not line.startswith("data: "):
+            continue
+        try:
+            data = json.loads(line[6:])
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        code = provider_error_code_from_text(data.get("error"))
+        if code:
+            logger.error("[STREAM] model refusal %s: %s", code, data.get("error"))
+            lines[i] = "data: " + json.dumps({"error": chat_message(code), "code": code})
+    return "\n".join(lines)
 
 
 def _chunk_signals_rate_limit(chunk: str) -> bool:
@@ -355,6 +384,7 @@ async def stream_adk_agent(
     base_url: str = None,
     streaming: bool = True,
     token: str = None,
+    state_delta: Optional[Dict[str, Any]] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Stream SSE events from ADK agent in real-time, with automatic retry on
@@ -390,6 +420,8 @@ async def stream_adk_agent(
         "newMessage": new_message,
         "streaming": streaming,
     }
+    if state_delta:
+        payload["stateDelta"] = state_delta
 
     logger.info(f"[STREAM] Starting SSE stream to {url} for agent {agent_name}")
 
@@ -442,6 +474,7 @@ async def stream_adk_agent(
                 # error chunk has been emitted by ADK and any follow-up
                 # bytes belong to the failed attempt.
                 break
+            chunk = _name_provider_refusals(chunk)
             if not overflowed:
                 content_buffer.append(chunk)
                 buffered_len += len(chunk)
@@ -478,6 +511,47 @@ async def stream_adk_agent(
         await asyncio.sleep((retry_delay or _CHAT_RATE_LIMIT_DEFAULT_DELAY) + 1.0)
 
 
+class AdkRunError(aiohttp.ClientError):
+    """``/run`` answered with an error.
+
+    Keeps what the server said -- the HTTP status and, when the server named
+    the cause (see ``core/provider_errors.py``), its ``code`` and log ``ref``
+    -- so a caller can tell a revoked model key from a crash. Still an
+    ``aiohttp.ClientError`` for the callers that catch that.
+    """
+
+    def __init__(
+        self,
+        status: int,
+        *,
+        code: Optional[str] = None,
+        detail: str = "",
+        ref: Optional[str] = None,
+    ) -> None:
+        super().__init__(f"Failed to run ADK agent: {status}")
+        self.status = status
+        self.code = code
+        self.detail = detail
+        self.ref = ref
+
+
+async def _raise_run_error(response) -> None:  # noqa: ANN001
+    body: Any = None
+    try:
+        body = json.loads(await response.text())
+    except (ValueError, aiohttp.ClientError):
+        pass
+    if not isinstance(body, dict):
+        body = {}
+    detail = body.get("detail")
+    raise AdkRunError(
+        response.status,
+        code=body.get("code") if isinstance(body.get("code"), str) else None,
+        detail=detail if isinstance(detail, str) else "",
+        ref=body.get("ref") if isinstance(body.get("ref"), str) else None,
+    )
+
+
 async def run_adk_agent(
     agent_name: str,
     user_id: str,
@@ -487,6 +561,7 @@ async def run_adk_agent(
     run_mode: str = "run",  # sse
     streaming=False,
     token: str = None,
+    state_delta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Run an ADK agent by making a POST request to the ADK endpoint.
@@ -521,6 +596,8 @@ async def run_adk_agent(
     }
     if run_mode == "run_sse":
         payload["streaming"] = streaming
+    if state_delta:
+        payload["stateDelta"] = state_delta
 
     # Added timeout to prevent hangs on heavy Mistral runs.
     # sock_read=900 matches the streaming path — heavy tool chains can take several minutes.
@@ -532,7 +609,8 @@ async def run_adk_agent(
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
             async with session.post(url, headers=headers, json=payload) as response:
-                response.raise_for_status()
+                if response.status >= 400:
+                    await _raise_run_error(response)
 
                 content_type = response.headers.get("Content-Type", "")
 
@@ -542,6 +620,8 @@ async def run_adk_agent(
 
                 # Handle regular JSON response
                 return await response.json()
+        except AdkRunError:
+            raise
         except aiohttp.ClientError as e:
             raise aiohttp.ClientError(f"Failed to run ADK agent: {e}")
         except json.JSONDecodeError as e:
