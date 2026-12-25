@@ -192,8 +192,8 @@ async def list_dashboard_schedules(
         )
 
     # Fetch all schedules from Mage for the agents pipeline
-    orchestrator = get_orchestrator()
     try:
+        orchestrator = get_orchestrator()
         all_schedules = orchestrator.client.get_pipeline_schedules(
             orchestrator.PIPELINE_UUID
         )
@@ -284,9 +284,8 @@ async def delete_dashboard_schedule(
         )
 
     # Verify ownership: the schedule must belong to one of the user's agents
-    orchestrator = get_orchestrator()
-
     try:
+        orchestrator = get_orchestrator()
         all_schedules = await asyncio.to_thread(
             orchestrator.client.get_pipeline_schedules,
             orchestrator.PIPELINE_UUID,
